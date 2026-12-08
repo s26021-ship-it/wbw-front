@@ -2085,7 +2085,7 @@ function LoginScreen({ loading, error, onGoogle, onPreview }) {
         {error && <p className="auth-message auth-error" role="alert">{error}</p>}
         <button className="google-button" onClick={onGoogle} disabled={loading}>{loading?<span className="button-spinner"/>:<GoogleMark/>}Google 계정으로 계속하기</button>
         <div className="preview-entry"><span>먼저 둘러보고 싶다면</span><button onClick={onPreview}>로컬 미리보기 <ChevronRight size={14}/></button></div>
-      </div><p className="login-legal">계속 진행하면 WBW의 이용 약관과 개인정보 처리방침에 동의하는 것으로 간주됩니다.</p></section>
+      </div></section>
     </div><footer className="login-footer"><span>© 2026 WBW</span><span>WRITE BY WRITING</span></footer>
   </main>;
 }
