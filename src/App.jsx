@@ -667,8 +667,17 @@ export default function App() {
   const saveChainRef = useRef(Promise.resolve());
   const geometry = pageGeometry(draft.page, draft.viewMode, stageWidth);
   const currentDoc = data.docs.find(d => d.id === selectedDoc);
-  const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)\/?$/);
-  const legacyShareMatch = window.location.pathname.match(/^\/share\/([^/]+)\/?$/);
+  const appBasePath = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+const currentPath = window.location.pathname;
+
+const appPath =
+  appBasePath &&
+  (currentPath === appBasePath || currentPath.startsWith(`${appBasePath}/`))
+    ? currentPath.slice(appBasePath.length) || '/'
+    : currentPath;
+
+const shareMatch = appPath.match(/^\/s\/([^/]+)\/?$/);
+const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
   const sharedDoc = shareMatch ? sharedServerDoc : legacyShareMatch ? data.docs.find(doc => doc.id === legacyShareMatch[1]) : null;
   const selectedFolder = data.folders.find(f => f.id === activeFolder);
   const childFolders = data.folders.filter(f => f.parent === activeFolder);
@@ -1922,25 +1931,27 @@ export default function App() {
   const themeClass = data.prefs.theme === 'black' ? 'theme-black' : data.prefs.theme === 'sky' ? 'theme-sky' : data.prefs.theme === 'sand' ? 'theme-sand' : data.prefs.theme === 'gray' ? 'theme-gray' : '';
   const exportPalette = themePalettes[data.prefs.theme] || themePalettes.mono;
   const exportTextColor = draft.color?.toLowerCase() === '#252525' ? exportPalette.foreground : draft.color;
-  const routePath = window.location.pathname.replace(/\/+$/, '') || '/';
-  const knownErrorPath = ['/403', '/500', '/offline', '/login'].includes(routePath);
-  const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(window.location.pathname);
+  const routePath = appPath.replace(/\/+$/, '') || '/';
+const knownErrorPath = ['/403', '/500', '/offline', '/login'].includes(routePath);
+const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(appPath);
   const showNotFound = routePath !== '/' && routePath !== '/index.html' && !knownErrorPath && !isShareRoute;
 
-  if (routePath === '/403') return <ErrorScreen kind="forbidden" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')}/>;
-  if (routePath === '/500') return <ErrorScreen kind="server" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')} onRetry={() => window.location.reload()}/>;
-  if (routePath === '/offline') return <ErrorScreen kind="offline" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')} onRetry={() => window.location.reload()}/>;
-  if (showNotFound) return <ErrorScreen kind="not-found" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')}/>;
-  if (fatalError) return <ErrorScreen kind={fatalError} themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')} onRetry={() => window.location.reload()}/>;
+  if (routePath === '/403') return <ErrorScreen kind="forbidden" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)
+
+  }/>;
+  if (routePath === '/500') return <ErrorScreen kind="server" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)} onRetry={() => window.location.reload()}/>;
+  if (routePath === '/offline') return <ErrorScreen kind="offline" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)} onRetry={() => window.location.reload()}/>;
+  if (showNotFound) return <ErrorScreen kind="not-found" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)}/>;
+  if (fatalError) return <ErrorScreen kind={fatalError} themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)} onRetry={() => window.location.reload()}/>;
 
   if (isShareRoute) {
     if (shareMatch && publicShareLoading) return <main className={`app-shell ${themeClass}`}><div className="auth-loading">공유한 글을 불러오고 있어요</div></main>;
-    if (shareMatch && fatalError) return <ErrorScreen kind={fatalError} themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')}/>;
-    if (!sharedDoc) return <ErrorScreen kind="not-found" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')}/>;
+    if (shareMatch && fatalError) return <ErrorScreen kind={fatalError} themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)}/>;
+    if (!sharedDoc) return <ErrorScreen kind="not-found" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)}/>;
     const sharedIsUploaded = sharedDoc.uploaded ?? sharedDoc.visibility !== '비공개';
-    if (!sharedIsUploaded || sharedDoc.visibility === '비공개') return <ErrorScreen kind="forbidden" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign('/')}/>;
+    if (!sharedIsUploaded || sharedDoc.visibility === '비공개') return <ErrorScreen kind="forbidden" themeClass={themeClass} font={data.prefs.font} onHome={() => window.location.assign(import.meta.env.BASE_URL)}/>;
     const passwordLocked = shareMatch ? publicShareLocked : sharedDoc.visibility === '비밀번호 보호' && !sharePasswordVerified;
-    return <ReadDocument doc={sharedDoc} theme={data.prefs.theme || 'white'} readerDefaults={data.prefs} viewerNickname={data.prefs.nickname} viewerEmail={authUser?.email} isShared locked={passwordLocked} password={sharePasswordInput} onPasswordChange={setSharePasswordInput} onVerify={confirmSharePassword} onBack={() => window.location.assign('/')} notice={notice} clearNotice={() => setNotice('')}/>;
+    return <ReadDocument doc={sharedDoc} theme={data.prefs.theme || 'white'} readerDefaults={data.prefs} viewerNickname={data.prefs.nickname} viewerEmail={authUser?.email} isShared locked={passwordLocked} password={sharePasswordInput} onPasswordChange={setSharePasswordInput} onVerify={confirmSharePassword} onBack={() => window.location.assign(import.meta.env.BASE_URL)} notice={notice} clearNotice={() => setNotice('')}/>;
   }
 
   if (!authReady) return <main className={`app-shell login-shell ${themeClass}`}><div className="auth-loading"><span className="brand-mark">w.</span><span>WBW를 준비하고 있어요</span></div></main>;
