@@ -2,14 +2,15 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import './styles.css';
 import './login.css';
 import {
-  AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowLeft, ArrowUpDown,
+  AlignCenter, AlignJustify, AlignLeft, AlignRight, ArrowDown, ArrowLeft, ArrowUpDown,
   Bold, BookOpen, Check, ChevronDown, ChevronRight, ChevronsUpDown,
   CircleHelp, Clock3, Download, FilePlus2, FileText, Folder,
   FolderPlus, Italic, Link2, LogOut, Menu, Minus, MoreHorizontal, PanelLeftClose,
   Plus, Printer, Search, Settings, Share2, SlidersHorizontal, Sparkles,
   Trash2, Underline, X
 } from 'lucide-react';
-import { getCurrentUser, startGoogleLogin, signOut, getFolders, createFolder as apiCreateFolder, updateFolder as apiUpdateFolder, removeFolder as apiRemoveFolder, getDocuments, getDocument, createDocument, updateDocument, moveDocument, deleteDocument, getShares, createShare, updateShare, getSettings, getFonts, updateSettings as apiUpdateSettings, getPublicShare, verifyPublicShare, downloadDocumentPdf } from './backend.js';
+import { getCurrentUser, startGoogleLogin, signOut, getFolders, createFolder as apiCreateFolder, updateFolder as apiUpdateFolder, removeFolder as apiRemoveFolder, getDocuments, getDocument, createDocument, updateDocument, moveDocument, deleteDocument, getShares, createShare, updateShare, getSettings, getFonts, getPdfFontStack, updateSettings as apiUpdateSettings, getPublicShare, verifyPublicShare, downloadDocumentPdf } from './backend.js';
+
 
 const initial = {
   folders: [
@@ -32,9 +33,9 @@ const loadData = () => {
     const saved = JSON.parse(localStorage.getItem('wbw-data') || '{}');
     const merged = { ...initial, ...saved };
     const migrationTime = Date.now();
-    return { ...merged, docs: merged.docs.map((doc, index) => {
+    return { ...merged, prefs: { ...merged.prefs, font: uiFont(merged.prefs?.font || initial.prefs.font) }, docs: merged.docs.map((doc, index) => {
       const { scheduleEnabled: _scheduleEnabled, scheduledAt: _scheduledAt, ...fields } = doc;
-      return { ...fields, created: doc.created ?? migrationTime - index };
+      return { ...fields, ...(doc.font ? { font: uiFont(doc.font) } : {}), created: doc.created ?? migrationTime - index };
     }) };
   }
   catch { return initial; }
@@ -77,8 +78,8 @@ function documentListTitle(doc) {
     const paragraph = parsed.body.querySelector('p') || parsed.body.firstElementChild;
     firstParagraph = paragraph ? htmlToPlainText(paragraph.outerHTML).replace(/[\r\n]+/g, ' ').trim() : '';
   }
-  if (!firstParagraph && !doc?.backendId) firstParagraph = String(doc?.preview || '').split(/\n/)[0].trim();
-  return firstParagraph.slice(0, 10) || '내용 없음';
+  if (!firstParagraph) firstParagraph = String(doc?.preview || '').split(/\n/)[0].trim();
+  return firstParagraph.slice(0, 10) || '새 글';
 }
 const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 function htmlToPlainText(html) {
@@ -106,7 +107,9 @@ function htmlToTipTap(html, attrs = {}) {
   });
   const defaultIndent = attrs?.wbw?.layout?.firstLineIndent ?? true;
   const inline = node => {
-    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ? [{ type: 'text', text: node.nodeValue }] : [];
+    // [PDF 수정] contenteditable이 만드는 비분리 공백(U+00A0)을 일반 공백으로 바꿔 저장한다.
+    // PDF 글꼴에 NBSP 글리프가 없으면 폭 0으로 찍혀 띄어쓰기가 사라진다.
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ? [{ type: 'text', text: node.nodeValue.replace(/\u00a0/g, ' ') }] : [];
     if (node.nodeType !== Node.ELEMENT_NODE) return [];
     const tag = node.tagName.toLowerCase();
     if (tag === 'br') return [{ type: 'hardBreak' }];
@@ -210,6 +213,35 @@ function normalizeServerDocument(serverDoc, fallback = {}, prefs = {}) {
   const wbwMeta = content?.attrs?.wbw || {};
   const layout = wbwMeta.layout || {};
   const style = wbwMeta.style || {};
+  const inlineFonts = new Map();
+  const collectInlineFonts = node => {
+    for (const mark of node?.marks || []) {
+      if (mark.type === 'textStyle' && mark.attrs?.fontFamily) {
+        const fontFamily = String(mark.attrs.fontFamily);
+        const key = uiFont(fontFamily);
+        const current = inlineFonts.get(key);
+        inlineFonts.set(key, { count: (current?.count || 0) + (node.text?.length || 1), fontFamily });
+      }
+    }
+    for (const child of node?.content || []) collectInlineFonts(child);
+  };
+  collectInlineFonts(content);
+  const inlineFont = [...inlineFonts.values()].sort((a, b) => b.count - a.count)[0]?.fontFamily;
+  const htmlFontCounts = new Map();
+  const htmlBody = serverDoc?.body ?? fallback.body ?? '';
+  if (htmlBody) {
+    const parsedBody = new DOMParser().parseFromString(htmlBody, 'text/html');
+    parsedBody.querySelectorAll('[style*="font-family"], font[face]').forEach(element => {
+      const family = element.style?.fontFamily || element.getAttribute('face');
+      if (!family) return;
+      const key = uiFont(family);
+      const current = htmlFontCounts.get(key);
+      htmlFontCounts.set(key, { count: (current?.count || 0) + (element.textContent?.length || 1), fontFamily: family });
+    });
+  }
+  const htmlFont = [...htmlFontCounts.values()].sort((a, b) => b.count - a.count)[0]?.fontFamily;
+  // Prefer document metadata, then stored text runs/HTML, before cached or account defaults.
+  const documentFont = style.uiFontFamily ?? style.fontFamily ?? inlineFont ?? htmlFont ?? serverDoc?.fontFamily ?? serverDoc?.font ?? fallback.font ?? prefs.font;
   const rawSpacing = serverDoc?.letterSpacing ?? serverDoc?.spacing ?? fallback.spacing ?? style.letterSpacing ?? (prefs.letterSpacing == null ? 0 : `${prefs.letterSpacing}em`);
   const rawSpacingValue = Number.parseFloat(rawSpacing);
   const spacingBaseSize = Number(serverDoc?.fontSize ?? fallback.size ?? style.fontSize ?? prefs.fontSize ?? 16);
@@ -223,7 +255,7 @@ function normalizeServerDocument(serverDoc, fallback = {}, prefs = {}) {
     backendId: serverDoc?.id ?? fallback.backendId,
     folder: (serverDoc?.folderId ?? fallback.folderId ?? fallback.folder) == null ? null : String(serverDoc?.folderId ?? fallback.folderId ?? fallback.folder),
     title: serverDoc?.title ?? fallback.title ?? '',
-    body: content ? tipTapToHtml(content, serverDoc?.fontFamily ?? serverDoc?.font ?? fallback.font ?? style.fontFamily ?? prefs.font) : (serverDoc?.body ?? fallback.body ?? ''),
+    body: content ? tipTapToHtml(content, documentFont) : (serverDoc?.body ?? fallback.body ?? ''),
     contentJson: content,
     page: pageSize,
     viewMode: serverDoc?.viewMode ?? fallback.viewMode ?? layout.viewMode ?? 'single',
@@ -231,7 +263,7 @@ function normalizeServerDocument(serverDoc, fallback = {}, prefs = {}) {
     marginRight: serverDoc?.marginRight ?? fallback.marginRight ?? layout.marginRight,
     marginBottom: serverDoc?.marginBottom ?? fallback.marginBottom ?? layout.marginBottom,
     marginLeft: serverDoc?.marginLeft ?? fallback.marginLeft ?? layout.marginLeft,
-    font: uiFont(serverDoc?.fontFamily ?? serverDoc?.font ?? fallback.font ?? style.fontFamily ?? prefs.font),
+    font: uiFont(documentFont),
     size: serverDoc?.fontSize ?? serverDoc?.size ?? fallback.size ?? style.fontSize ?? prefs.fontSize ?? 16,
     spacing,
     line: serverDoc?.lineHeight ?? serverDoc?.line ?? fallback.line ?? style.lineHeight ?? prefs.lineHeight ?? 1.9,
@@ -265,19 +297,31 @@ const themePalettes = {
   gray: { background: '#eeeeee', foreground: '#20201f' },
   sand: { background: '#f5f0e8', foreground: '#342f28' }
 };
-const paperStyle = draft => ({
-  '--paper-font': draft.font,
-  '--paper-size': `${draft.size}px`,
-  '--paper-spacing': `${draft.spacing}px`,
-  '--paper-line': draft.line,
-  '--paper-paragraph-spacing': `${draft.paragraphSpacing ?? 0.8}em`,
-  '--paper-color': draft.color,
-  '--paper-margin-top': `${draft.marginTop ?? 24}mm`,
-  '--paper-margin-right': `${draft.marginRight ?? 24}mm`,
-  '--paper-margin-bottom': `${draft.marginBottom ?? 24}mm`,
-  '--paper-margin-left': `${draft.marginLeft ?? 24}mm`,
-  '--paper-first-line-indent': draft.firstLineIndent === false ? '0' : '1em'
-});
+// [수정 5] 대체 글꼴(fallback)이 들어 있는 fontPreviewFamily를 용지에도 사용한다.
+const paperStyle = (draft, sheetWidth = null, fontStack = null) => {
+  const size = pageSizes[draft.page] || pageSizes.A4;
+  const layoutWidth = draft.page === 'Letter' ? pageSizes.A4.width : size.width;
+  const mmScale = sheetWidth == null ? null : sheetWidth / layoutWidth;
+  const length = value =>
+    `${mmScale == null ? value : value * mmScale}${mmScale == null ? 'mm' : 'px'}`;
+
+  return {
+    '--paper-font': fontStack || fontPreviewFamily[draft.font] || draft.font,
+    '--paper-size': `${draft.size}px`,
+    '--paper-spacing': `${draft.spacing}px`,
+    '--paper-line': draft.line,
+    '--paper-paragraph-spacing': `${draft.paragraphSpacing ?? 0.8}em`,
+    '--paper-color': draft.color,
+    '--paper-margin-top': length(draft.marginTop ?? 24),
+    '--paper-margin-right': length(draft.marginRight ?? 24),
+    '--paper-margin-bottom': length(draft.marginBottom ?? 24),
+    '--paper-margin-left': length(draft.marginLeft ?? 24),
+    '--paper-content-width': length(
+      Math.max(0, layoutWidth - (draft.marginLeft ?? 24) - (draft.marginRight ?? 24))
+    ),
+    '--paper-first-line-indent': draft.firstLineIndent === false ? '0' : '1em',
+  };
+};
 
 /* ------------------------------------------------------------------
    쪽(페이지) 계산
@@ -287,11 +331,13 @@ const paperStyle = draft => ({
    - 양면 보기는 같은 흐름을 1 2 / 3 4 순서로 배치하고, 종이 전체를 축소해서 글자·자간도 같은 비율로 줄어든다.
    ------------------------------------------------------------------ */
 const SHEET_GAP = 20;
-const MM_TO_PX = 96 / 25.4;
-const REF_SHEET_WIDTH = { A4: 900, A5: 900 * 148 / 210, Letter: 900 };
+// A4의 CSS 픽셀 폭(210mm × 96dpi)으로 편집 레이아웃을 유지해 PDF와 줄폭을 맞춘다.
+const REF_SHEET_WIDTH = { A4: 794, A5: 794 * 148 / 210, Letter: 794 };
 function pageGeometry(page, viewMode, available) {
   const size = pageSizes[page] || pageSizes.A4;
-  const ratio = size.height / size.width;
+  // Preserve A4's width when switching to Letter so text wrapping and spacing stay stable.
+  const layoutWidth = page === 'Letter' ? pageSizes.A4.width : size.width;
+  const ratio = size.height / layoutWidth;
   const double = page !== 'Letter' && viewMode === 'double';
   const room = Math.max(240, Number(available) || 900);
   let sheetW;
@@ -300,10 +346,10 @@ function pageGeometry(page, viewMode, available) {
     sheetW = REF_SHEET_WIDTH[page] || 900;
     scale = Math.min(1, room / (sheetW * 2 + SHEET_GAP));
   } else {
-    const base = Math.min(room, 900);
-    sheetW = page === 'A5' ? base * 148 / 210 : base;
+    // 단면은 화면에 맞추느라 본문 폭을 줄이지 않는다. 좁은 화면은 가로로 스크롤한다.
+    sheetW = REF_SHEET_WIDTH[page] || REF_SHEET_WIDTH.A4;
   }
-  return { double, sheetW, sheetH: sheetW * ratio, gap: SHEET_GAP, scale };
+  return { double, page, sheetW, sheetH: sheetW * ratio, gap: SHEET_GAP, scale };
 }
 function cleanEditorHtml(editor) {
   const clone = editor.cloneNode(true);
@@ -321,8 +367,9 @@ function paginateEditor(editor, geometry, margins) {
   if (!editor) return 1;
   const { double, sheetW, sheetH, gap } = geometry;
   const unit = sheetH + gap;
-  const topMargin = Math.max(0, (Number(margins.top) || 0) * MM_TO_PX);
-  const bottomMargin = Math.max(0, (Number(margins.bottom) || 0) * MM_TO_PX);
+  const mmToPagePx = sheetW / (pageSizes[geometry.page]?.width || pageSizes.A4.width);
+  const topMargin = Math.max(0, (Number(margins.top) || 0) * mmToPagePx);
+  const bottomMargin = Math.max(0, (Number(margins.bottom) || 0) * mmToPagePx);
   const usable = Math.max(40, sheetH - topMargin - bottomMargin);
   const origin = editor.offsetTop;
   const contentStart = page => page * unit + topMargin;
@@ -372,13 +419,81 @@ function paginateEditor(editor, geometry, margins) {
 }
 
 const randomNames = ['말하는 하마', '느긋한 문어', '잠든 고양이', '산책하는 구름', '수줍은 여우', '책 읽는 펭귄', '느린 거북이'];
-const API_FONT_FAMILIES = ['Pretendard', 'Noto Serif KR', 'Noto Sans KR', 'Nanum Myeongjo', 'Nanum Gothic', 'Gowun Batang', 'Gowun Dodum'];
-const apiFont = font => {
-  const name = String(font || '').split(',')[0].replace(/["']/g, '').trim();
-  const mapped = ({ Pretendard: 'Pretendard', '맑은 고딕': 'Noto Sans KR', 'Malgun Gothic': 'Noto Sans KR', 'sans-serif': 'Noto Sans KR', Georgia: 'Noto Serif KR', serif: 'Noto Serif KR', 바탕: 'Nanum Myeongjo', Batang: 'Nanum Myeongjo' })[name] || name;
-  return API_FONT_FAMILIES.includes(mapped) ? mapped : 'Noto Serif KR';
+// 화면 라벨만 API가 받는 글꼴 ID로 바꾼다. PDF 대체 글꼴(Gelasio, Nanum Myeongjo 등)을
+// 원래 선택한 글꼴(Georgia, Batang 등)로 역매핑하면 서로 다른 ID가 하나로 합쳐지므로,
+// 이 별칭 표 이외의 이름은 그대로 보존한다.
+const FONT_LABEL_TO_API = {
+  '바탕': 'Batang', '프리텐다드': 'Pretendard',
+  // [글꼴 수정] 'serif'는 /api/fonts 카탈로그에 없는 이름이므로, 서버가 아는 'Noto Serif KR'로 보낸다.
+  // (uiFont가 'Noto Serif KR'을 다시 'serif'로 되돌리므로 저장 후 다시 열어도 왕복이 맞는다.)
+  serif: 'Noto Serif KR',
+  '본명조': 'Noto Serif KR', '본고딕': 'Noto Sans KR', '나눔명조': 'Nanum Myeongjo',
+  '나눔고딕': 'Nanum Gothic', '고운바탕': 'Gowun Batang', '고운돋움': 'Gowun Dodum'
 };
-const uiFont = font => ({ 'Noto Sans KR': 'Pretendard', 'Noto Serif KR': 'Georgia', 'Nanum Myeongjo': '바탕', 'Nanum Gothic': '맑은 고딕', 'Gowun Batang': '바탕', 'Gowun Dodum': 'Pretendard' }[font] || 'Pretendard');
+const LEGACY_FONT_MARKERS = { pretendard: 'Pretendard', georgia: 'Georgia', batang: 'Batang', malgun: 'Malgun Gothic', serif: 'serif' };
+const fontMarkerId = family => [...String(family || 'Pretendard')].map(char => char.codePointAt(0).toString(16)).join('-');
+const fontFromMarker = font => {
+  const match = String(font || '').match(/wbw-font-([a-z0-9-]+)/i);
+  if (!match) return null;
+  if (LEGACY_FONT_MARKERS[match[1].toLowerCase()]) return LEGACY_FONT_MARKERS[match[1].toLowerCase()];
+  const points = match[1].split('-').map(value => Number.parseInt(value, 16));
+  if (!points.length || points.some(value => !Number.isFinite(value) || value < 0 || value > 0x10ffff)) return null;
+  try { return String.fromCodePoint(...points); } catch { return null; }
+};
+const fontId = font => {
+  const marked = fontFromMarker(font);
+  if (marked) return marked;
+  const name = String(font || '').split(',')[0].replace(/["']/g, '').trim();
+  return FONT_LABEL_TO_API[name] || name || 'Pretendard';
+};
+const apiFont = fontId;
+const uiFont = font => {
+  const marked = fontFromMarker(font);
+  const name = marked || String(font || '').split(',')[0].replace(/["']/g, '').trim();
+  if (DEFAULT_FONT_OPTIONS.some(option => option.family === name)) return name;
+  return ({
+    Batang: '바탕', 'Nanum Myeongjo': '바탕', 'Gowun Batang': '바탕',
+    // 기존 저장 문서에 남아 있는 맑은 고딕은 PDF 대체 글꼴인 Pretendard로 정규화한다.
+    '맑은 고딕': 'Pretendard', 'Malgun Gothic': 'Pretendard',
+    'Noto Sans KR': 'Pretendard', 'Nanum Gothic': 'Pretendard', 'Gowun Dodum': 'Pretendard',
+    Gelasio: 'Georgia', 'Noto Serif KR': 'serif', 'sans-serif': 'Pretendard'
+  })[name] || 'Pretendard';
+};
+const DEFAULT_FONT_OPTIONS = [
+  { family: 'Pretendard', label: 'Pretendard' },
+  { family: 'Georgia', label: 'Georgia' },
+  { family: '바탕', label: '바탕' },
+  { family: 'serif', label: 'serif' }
+];
+// API 글꼴 목록은 대체 글꼴 조회용으로만 쓰고, 사용자가 고르는 항목은 네 가지로 고정한다.
+const fontOptions = () => DEFAULT_FONT_OPTIONS;
+// [글꼴 수정] 한글 대체 글꼴과 generic 계열(serif/sans-serif)을 항상 포함하도록 보강한다.
+const fontPreviewFamily = {
+  Pretendard: '"Pretendard", "Noto Sans KR", sans-serif',
+  Georgia: 'Georgia, "Gelasio", "Noto Serif KR", Batang, serif',
+  '바탕': '"바탕", Batang, "Nanum Myeongjo", "Noto Serif KR", serif',
+  serif: '"Noto Serif KR", "Nanum Myeongjo", serif'
+};
+const GENERIC_FONTS = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui']);
+const quoteFont = name => {
+  const clean = String(name).replace(/["']/g, '').trim();
+  return GENERIC_FONTS.has(clean) ? clean : `"${clean.replace(/"/g, '\\"')}"`;
+};
+// [글꼴 수정] 글꼴 스택 순서: ① 사용자가 고른 글꼴(로컬 대체 포함) → ② 서버 PDF 대체 글꼴 → ③ 식별 표식 → ④ generic.
+// 예전에는 서버 PDF 스택이 앞에 있어서, 화면에는 선택한 글꼴이 아니라 PDF 대체 글꼴(예: Georgia→Gelasio,
+// 바탕/serif→Nanum Myeongjo)이 먼저 보였다. 어떤 글꼴인지는 스택의 첫 글꼴이 아니라 끝의 표식(wbw-font-*)으로
+// 판별하므로 순서를 바꿔도 uiFont/apiFont 왕복에는 영향이 없다.
+// catalog가 비어 있어도(비로그인, /api/fonts 실패, 읽기 화면) 항상 안전한 스택을 돌려준다.
+function buildFontStack(catalog, family) {
+  const server = getPdfFontStack(catalog, family).map(quoteFont);
+  const local = (fontPreviewFamily[family] || `${quoteFont(family)}, sans-serif`)
+    .split(/,\s*/).filter(Boolean).map(quoteFont);
+  const marker = [`"wbw-font-${fontMarkerId(family)}"`];
+  const names = [...new Set([...server, ...local])];
+  const generic = names.filter(name => GENERIC_FONTS.has(name));
+  const concrete = names.filter(name => !GENERIC_FONTS.has(name));
+  return [...concrete, ...marker, ...generic].join(', ');
+}
 function apiSettingsFromPrefs(prefs, previous = {}) {
   const { updatedAt: _updatedAt, ...settings } = previous;
   const palette = themePalettes[prefs.theme] || themePalettes.white;
@@ -439,9 +554,12 @@ function ReadDocument({ doc, theme, onBack, isShared, viewerNickname = '말하�
   const [menuOpen, setMenuOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const menuRef = useRef(null);
+  const bodyRef = useRef(null);
   const contentColor = doc.color?.toLowerCase() === '#252525' ? palette.foreground : (doc.color || palette.foreground);
   const readerSpacing = doc.spacing ?? (readerDefaults.letterSpacing == null ? '0px' : `${readerDefaults.letterSpacing}em`);
   const readerParagraphSpacing = doc.paragraphSpacing ?? readerDefaults.paragraphSpacing ?? 0.8;
+  // [글꼴 수정] 읽기 화면/공유 페이지는 서버 글꼴 목록이 없으므로 로컬 대체 글꼴 스택을 사용한다.
+  const readerFontStack = buildFontStack([], doc.font || readerDefaults.font || 'Pretendard');
   useEffect(() => {
     const oldBodyColor = document.body.style.backgroundColor;
     const oldHtmlColor = document.documentElement.style.backgroundColor;
@@ -450,21 +568,35 @@ function ReadDocument({ doc, theme, onBack, isShared, viewerNickname = '말하�
     return () => { document.body.style.backgroundColor = oldBodyColor; document.documentElement.style.backgroundColor = oldHtmlColor; };
   }, [palette.background]);
   useEffect(() => {
+    if (!notice) return undefined;
+    const timer = setTimeout(() => clearNotice?.(), 3000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  useEffect(() => {
     if (!menuOpen) return undefined;
     const closeOutside = event => { if (!menuRef.current?.contains(event.target)) setMenuOpen(false); };
     document.addEventListener('pointerdown', closeOutside);
     return () => { document.removeEventListener('pointerdown', closeOutside); };
   }, [menuOpen]);
+  // [글꼴 수정] 본문 안의 인라인 글꼴(<span style="font-family:...">)에도 대체 글꼴을 붙인다.
+  useEffect(() => {
+    const root = bodyRef.current;
+    if (!root) return;
+    root.querySelectorAll('[style*="font-family"], font[face]').forEach(element => {
+      const name = element.style?.fontFamily || element.getAttribute('face');
+      if (name) element.style.fontFamily = buildFontStack([], uiFont(name));
+    });
+  }, [doc.body, locked]);
   return <main className={`app-shell reader-shell ${themeClass}`} style={{ '--app-font': doc.font || 'Pretendard', '--reader-bg': palette.background, '--reader-text': palette.foreground }}>
     <header className="reader-topbar"><button className="brand" onClick={onBack}><span className="brand-mark">w.</span><span>WBW</span></button><div className="reader-actions"><span className="reader-label">READING</span>{!isShared && !locked && <div className="reader-menu-wrap" ref={menuRef}><button className="reader-more" aria-label="글 메뉴" aria-expanded={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal size={20}/></button>{menuOpen && <div className="row-menu reader-row-menu"><button onClick={() => { setMenuOpen(false); onEdit?.(); }}>수정하기</button><button className="danger" onClick={() => { setMenuOpen(false); onDelete?.(); }}>삭제하기</button></div>}</div>}<button className="avatar reader-avatar" aria-label="프로필 열기" onClick={() => setProfileOpen(true)}>{viewerNickname.slice(0,1) || 'W'}</button></div></header>
-    {locked ? <section className="reader-password-card"><div className="reader-lock-mark">w.</div><span className="eyebrow">PASSWORD PROTECTED</span><h1>비밀번호를 입력해 주세요</h1><p>글쓴이가 공유한 글을 읽으려면 비밀번호가 필요해요.</p><form onSubmit={e => { e.preventDefault(); onVerify(); }}><input type="password" value={password} onChange={e => onPasswordChange(e.target.value)} autoFocus placeholder="열람 비밀번호"/><button className="button button-dark">글 읽기</button></form></section> : <article className="reader-paper" style={{ fontFamily: doc.font || 'Pretendard', color: palette.foreground }}>
+    {locked ? <section className="reader-password-card"><div className="reader-lock-mark">w.</div><span className="eyebrow">PASSWORD PROTECTED</span><h1>비밀번호를 입력해 주세요</h1><p>글쓴이가 공유한 글을 읽으려면 비밀번호가 필요해요.</p><form onSubmit={e => { e.preventDefault(); onVerify(); }}><input type="password" value={password} onChange={e => onPasswordChange(e.target.value)} autoFocus placeholder="열람 비밀번호"/><button className="button button-dark">글 읽기</button></form></section> : <article className="reader-paper" style={{ fontFamily: readerFontStack, color: palette.foreground }}>
       <div className="reader-paper-meta"><span>WRITE BY WRITING</span><span>{formatDate(doc.updated || Date.now())}</span></div>
       <h1 style={{ color: palette.foreground }}>{doc.title || '제목 없는 글'}</h1>
       <div className="reader-author">{doc.authorNickname || (!isShared ? viewerNickname : '') || '말하는 하마'}</div>
-      <div className={`reader-body ${doc.firstLineIndent === false ? '' : 'first-line-indent'}`} style={{ '--reader-paragraph-spacing': `${readerParagraphSpacing}em`, fontFamily: doc.font || readerDefaults.font || 'Pretendard', fontSize: `${doc.size ?? readerDefaults.fontSize ?? 16}px`, lineHeight: doc.line ?? readerDefaults.lineHeight ?? 1.9, letterSpacing: typeof readerSpacing === 'number' ? `${readerSpacing}px` : readerSpacing, color: contentColor }} dangerouslySetInnerHTML={{ __html: doc.body || '' }}/>
+      <div ref={bodyRef} className={`reader-body ${doc.firstLineIndent === false ? '' : 'first-line-indent'}`} style={{ '--reader-paragraph-spacing': `${readerParagraphSpacing}em`, fontFamily: readerFontStack, fontSize: `${doc.size ?? readerDefaults.fontSize ?? 16}px`, lineHeight: doc.line ?? readerDefaults.lineHeight ?? 1.9, letterSpacing: typeof readerSpacing === 'number' ? `${readerSpacing}px` : readerSpacing, color: contentColor }} dangerouslySetInnerHTML={{ __html: doc.body || '' }}/>
     </article>}
     {dialog && <Modal title={dialog.title} close={() => closeDialog(false)}><div className="confirm-dialog-copy"><p>{dialog.message}</p></div><div className="modal-footer"><button className="button button-outline" onClick={() => closeDialog(false)}>취소</button><button className={`button ${dialog.danger?'button-danger':'button-dark'}`} onClick={() => closeDialog(true)}>{dialog.confirmLabel || '확인'}</button></div></Modal>}
-    {notice && <div className="notice-veil" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)clearNotice()}}><section className="notice-dialog" role="alertdialog" aria-modal="true" aria-live="assertive"><div className="notice-icon"><Check size={18}/></div><p>{notice}</p><button className="button button-dark" onClick={clearNotice}>확인</button></section></div>}
+    {notice && <div className="toast" role="status" aria-live="polite"><Check size={16}/>{notice}</div>}
     {profileOpen && <><div className="drawer-scrim" onClick={() => setProfileOpen(false)}/><aside className="profile-drawer"><header className="drawer-head"><span className="eyebrow">ACCOUNT</span><IconButton title="닫기" onClick={() => setProfileOpen(false)}><X size={18}/></IconButton></header><div className="profile-summary"><div className="profile-avatar">{viewerNickname.slice(0,1) || 'W'}</div><h2>{viewerNickname}</h2><p>{viewerEmail || 'WBW 사용자'}</p><span className="profile-tag">WBW WRITER</span></div><div className="drawer-rule"/><button className="drawer-link" onClick={onBack}><BookOpen size={18}/><span>{isShared ? 'WBW 둘러보기' : '내 서재'}</span><ChevronRight size={16}/></button>{onOpenSettings && <button className="drawer-link" onClick={() => { setProfileOpen(false); onOpenSettings(); }}><Settings size={18}/><span>환경 설정</span><ChevronRight size={16}/></button>}</aside></>}
   </main>;
 }
@@ -502,14 +634,22 @@ export default function App() {
   const [toastNotice, setToastNotice] = useState('');
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
   const [pdfFontFamilies, setPdfFontFamilies] = useState([]);
+  const [pdfFontCatalog, setPdfFontCatalog] = useState([]);
   const [draft, setDraft] = useState({ title: '', body: '', page: 'A4', viewMode: 'single', visibility: '비공개', marginTop: 24, marginRight: 24, marginBottom: 24, marginLeft: 24, firstLineIndent: true, font: 'Pretendard', size: 16, spacing: 0, line: 1.9, color: '#252525', paragraphSpacing: 0.8 });
+
+  // [글꼴 수정] 선택한 글꼴 → 서버 PDF 대체 → 표식 → generic 순서로 항상 안전한 스택을 만든다.
+  const cssFontStackFor = family => buildFontStack(pdfFontCatalog, family);
   const [inlineFormat, setInlineFormat] = useState({});
   const [sizeInput, setSizeInput] = useState('16');
   const [passwordDraft, setPasswordDraft] = useState('');
+  const [shareState, setShareState] = useState({ loading: false, share: null });
   const [saveState, setSaveState] = useState('저장됨');
   const [pageCount, setPageCount] = useState(1);
   const [stageWidth, setStageWidth] = useState(0);
+  // [수정 3] 글을 "열 때"만 올라가는 키. selectedDoc이 서버 id로 바뀌어도 에디터를 다시 열지 않는다.
+  const [editorKey, setEditorKey] = useState(0);
   const editorRef = useRef(null);
+  const placeholderRef = useRef(null);
   const workspaceRef = useRef(null);
   const timerRef = useRef(null);
   const nicknameSyncTimerRef = useRef(null);
@@ -519,6 +659,12 @@ export default function App() {
   const previousModalRef = useRef('');
   const pageBreakLockRef = useRef(0);
   const layoutPagesRef = useRef(null);
+  // [수정 4] 자동저장이 항상 최신 함수/값을 쓰고, 한 번에 하나씩만 실행되도록 하는 ref들
+  const saveDraftRef = useRef(null);
+  const selectedDocRef = useRef(null);
+  const docMetaRef = useRef({});      // { [문서 id]: { backendId, version } }
+  const docAliasRef = useRef({});     // { [예전 로컬 id]: 서버 id }
+  const saveChainRef = useRef(Promise.resolve());
   const geometry = pageGeometry(draft.page, draft.viewMode, stageWidth);
   const currentDoc = data.docs.find(d => d.id === selectedDoc);
   const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)\/?$/);
@@ -528,6 +674,7 @@ export default function App() {
   const childFolders = data.folders.filter(f => f.parent === activeFolder);
   const visibleDocs = useMemo(() => data.docs.filter(d => (activeFolder === null || d.folder === activeFolder) && (!query || documentListTitle(d).toLowerCase().includes(query.toLowerCase()) || String(d.preview || '').toLowerCase().includes(query.toLowerCase()))).sort((a,b) => sortMode === 'modified' ? (b.updated ?? 0) - (a.updated ?? 0) : (b.created ?? b.updated ?? 0) - (a.created ?? a.updated ?? 0)), [data.docs, activeFolder, query, sortMode]);
   const totalCount = data.docs.length;
+  selectedDocRef.current = selectedDoc;
 
   useEffect(() => {
     const clearSelectionOnBlankClick = event => {
@@ -582,11 +729,26 @@ export default function App() {
       try {
         const [serverFolders, page, serverSettings, serverFonts] = await Promise.all([getFolders(), getDocuments(), getSettings(), getFonts().catch(() => [])]);
         if (!active) return;
-        const availablePdfFonts = (serverFonts || []).filter(font => font.pdfAvailable).map(font => font.family);
+        const fontList = Array.isArray(serverFonts) ? serverFonts : [];
+        const availablePdfFonts = fontList
+          .filter(font => font.pdfAvailable)
+          .map(font => font.family);
+
+        setPdfFontCatalog(fontList);
         setPdfFontFamilies(availablePdfFonts);
         const folders = (serverFolders || []).map(folder => ({ id: String(folder.id), backendId: folder.id, name: folder.name, parent: null, sortOrder: folder.sortOrder ?? 0, documentCount: folder.documentCount ?? 0 }));
         const docs = await Promise.all((page?.items || []).map(async item => {
-          let doc = { id: String(item.id), backendId: item.id, folder: item.folderId == null ? null : String(item.folderId), title: item.title || '', body: '', preview: item.preview || '', authorNickname: data.prefs.nickname, version: item.version, created: item.createdAt ? Date.parse(item.createdAt) : Date.now(), updated: item.updatedAt ? Date.parse(item.updatedAt) : Date.now(), uploaded: false, visibility: '비공개' };
+          const cachedDoc = data.docs.find(doc => String(doc.backendId ?? doc.id) === String(item.id));
+          const cachedDocumentSettings = cachedDoc ? {
+            page: cachedDoc.page, viewMode: cachedDoc.viewMode,
+            marginTop: cachedDoc.marginTop, marginRight: cachedDoc.marginRight,
+            marginBottom: cachedDoc.marginBottom, marginLeft: cachedDoc.marginLeft,
+            firstLineIndent: cachedDoc.firstLineIndent, font: cachedDoc.font,
+            size: cachedDoc.size, spacing: cachedDoc.spacing, line: cachedDoc.line,
+            color: cachedDoc.color, paragraphSpacing: cachedDoc.paragraphSpacing,
+            contentJson: cachedDoc.contentJson
+          } : {};
+          let doc = { ...cachedDocumentSettings, id: String(item.id), backendId: item.id, folder: item.folderId == null ? null : String(item.folderId), title: item.title || '', body: '', preview: item.preview || '', authorNickname: data.prefs.nickname, version: item.version, created: item.createdAt ? Date.parse(item.createdAt) : Date.now(), updated: item.updatedAt ? Date.parse(item.updatedAt) : Date.now(), uploaded: false, visibility: '비공개' };
           if (!String(item.title || '').trim() || item.title === '제목 없음') {
             try {
               const details = await getDocument(item.id);
@@ -653,6 +815,11 @@ export default function App() {
     const timer = setTimeout(() => setToastNotice(''), 3000);
     return () => clearTimeout(timer);
   }, [toastNotice]);
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timer = setTimeout(() => setNotice(''), 3000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   /* 편집기: 작업 공간 너비 측정 → 용지/쪽 크기 계산에 사용 */
   useLayoutEffect(() => {
@@ -669,12 +836,18 @@ export default function App() {
     observer.observe(workspace);
     return () => observer.disconnect();
   }, [view]);
-  /* 편집기: 글 열기 (본문 HTML을 편집 영역에 넣음) */
+  /* 편집기: 글 열기 (본문 HTML을 편집 영역에 넣음) — [수정 3] selectedDoc 대신 editorKey */
   useLayoutEffect(() => {
     if (view !== 'editor' || !editorRef.current) return;
     const editor = editorRef.current;
     try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch { /* 지원하지 않는 브라우저는 기본값 사용 */ }
     editor.innerHTML = draft.body || '<p><br></p>';
+    // [글꼴 수정] 저장된 인라인 글꼴은 이름 하나뿐이므로, 다시 열 때 대체 글꼴 스택을 입혀서
+    // 선택 직후와 재로드 후의 글꼴 모양이 같아지게 한다.
+    editor.querySelectorAll('[style*="font-family"], font[face]').forEach(element => {
+      const name = element.style?.fontFamily || element.getAttribute('face');
+      if (name) element.style.fontFamily = cssFontStackFor(uiFont(name));
+    });
     setInlineFormat({});
     editor.focus({ preventScroll: true });
     const firstBlock = editor.firstElementChild || editor;
@@ -685,8 +858,10 @@ export default function App() {
     selection?.removeAllRanges();
     selection?.addRange(range);
     editorSelectionRef.current = range.cloneRange();
+    positionEmptyPlaceholder(range);
+    setInlineFormat(readSelectionFormat(range));
     editorHistoryRef.current = { undo: [], redo: [], pending: null, last: captureEditorSnapshot(), transaction: false, applying: false };
-  }, [view, selectedDoc]);
+  }, [view, editorKey]);
   /* 편집기: 글/서식/용지가 바뀔 때마다 쪽 배치를 다시 계산 */
   useLayoutEffect(() => {
     if (view !== 'editor' || !editorRef.current) return undefined;
@@ -694,11 +869,56 @@ export default function App() {
     let alive = true;
     document.fonts?.ready?.then(() => { if (alive) layoutPagesRef.current?.(); });
     return () => { alive = false; };
-  }, [view, selectedDoc, draft.body, draft.page, draft.viewMode, draft.marginTop, draft.marginBottom, draft.marginLeft, draft.marginRight, draft.font, draft.size, draft.spacing, draft.line, draft.paragraphSpacing, draft.firstLineIndent, geometry.double, geometry.sheetW, geometry.sheetH]);
+  }, [
+  view,
+  selectedDoc,
+  draft.body,
+  draft.page,
+  draft.viewMode,
+  draft.marginTop,
+  draft.marginBottom,
+  draft.marginLeft,
+  draft.marginRight,
+  draft.font,
+  draft.size,
+  draft.spacing,
+  draft.line,
+  draft.paragraphSpacing,
+  draft.firstLineIndent,
+  geometry.double,
+  geometry.sheetW,
+  geometry.sheetH,
+  pdfFontCatalog,
+]);
   layoutPagesRef.current = layoutPages;
+  saveDraftRef.current = saveDraft;
+  /* [수정 6] 글꼴이 늦게 로드되어도 쪽 배치를 다시 계산 */
+  useEffect(() => {
+    if (view !== 'editor') return undefined;
+    const relayout = () => layoutPagesRef.current?.();
+    document.fonts?.addEventListener?.('loadingdone', relayout);
+    return () => document.fonts?.removeEventListener?.('loadingdone', relayout);
+  }, [view]);
   useEffect(() => {
     setSizeInput(String(inlineFormat.size ?? draft.size));
   }, [inlineFormat.size, draft.size]);
+  useEffect(() => {
+    if (view !== 'editor') return undefined;
+    const syncSelectionFormat = () => {
+      const selection = window.getSelection();
+      const editor = editorRef.current;
+      // Toolbar controls take focus while the user picks a format. Keep the
+      // editor's saved range intact until the formatting command restores it.
+      if (document.activeElement?.closest?.('.toolbar')) return;
+      if (!selection?.rangeCount || !editor?.contains(selection.anchorNode)) return;
+      const range = selection.getRangeAt(0).cloneRange();
+      editorSelectionRef.current = range;
+      positionEmptyPlaceholder(range);
+      setInlineFormat(readSelectionFormat(range));
+    };
+    document.addEventListener('selectionchange', syncSelectionFormat);
+    return () => document.removeEventListener('selectionchange', syncSelectionFormat);
+  }, [view, geometry.double, geometry.scale]);
 
   function layoutPages() {
     const editor = editorRef.current;
@@ -753,6 +973,11 @@ export default function App() {
     }));
     const successful = results.filter(result => result.status === 'fulfilled').map(result => result.value);
     if (successful.length) {
+      // 열려 있는 글의 버전 정보도 같이 갱신해 이후 자동저장이 버전 충돌을 내지 않게 한다.
+      successful.forEach(item => {
+        const meta = docMetaRef.current[item.doc.id];
+        if (meta) docMetaRef.current[item.doc.id] = { ...meta, version: item.saved.version ?? meta.version };
+      });
       setData(current => ({ ...current, docs: current.docs.map(doc => {
         const saved = successful.find(item => item.doc.id === doc.id);
         return saved ? { ...doc, authorNickname: nickname, contentJson: saved.content, version: saved.saved.version ?? doc.version, updated: Date.parse(saved.saved.updatedAt || '') || doc.updated } : doc;
@@ -767,7 +992,15 @@ export default function App() {
         const full = normalizeServerDocument(serverDoc, { ...doc, authorNickname: doc.authorNickname || data.prefs.nickname }, data.prefs);
         setData(current => ({ ...current, docs: current.docs.map(item => item.id === doc.id ? { ...item, ...full } : item) }));
         showDocEditor(full);
-      }).catch(error => setNotice(error.message || '글을 불러오지 못했어요.'));
+      }).catch(error => {
+        // If fetching the latest server copy fails, still let the user open the saved local copy.
+        if (typeof doc.body === 'string' || doc.contentJson) {
+          showDocEditor(doc);
+          setToastNotice('최신 글을 불러오지 못해 저장된 내용으로 열었어요.');
+          return;
+        }
+        setNotice(error.message || '글을 불러오지 못했어요.');
+      });
       return;
     }
     showDocEditor(doc);
@@ -777,14 +1010,40 @@ export default function App() {
     const storedSpacing = Number.parseFloat(doc.spacing);
     const spacing = Number.isFinite(storedSpacing) ? (typeof doc.spacing === 'string' && doc.spacing.trim().endsWith('em') ? storedSpacing * (doc.size || 16) : storedSpacing) : 0;
     const page = String(doc.page || 'A4').toUpperCase() === 'LETTER' ? 'Letter' : (doc.page || 'A4');
-    setSelectedDoc(doc.id); setDraftFolder(doc.folder ?? null); setDraft({ title: doc.title === '제목 없음' ? '' : (doc.title || ''), body: doc.body || '<p><br></p>', page, viewMode: page === 'Letter' ? 'single' : (doc.viewMode || 'single'), visibility: doc.visibility || '비공개', marginTop: doc.marginTop ?? oldMargin, marginRight: doc.marginRight ?? oldMargin, marginBottom: doc.marginBottom ?? oldMargin, marginLeft: doc.marginLeft ?? oldMargin, firstLineIndent: doc.firstLineIndent ?? doc.contentJson?.attrs?.wbw?.layout?.firstLineIndent ?? true, font: doc.font || data.prefs.font, size: doc.size || 16, spacing, line: doc.line || 1.9, color: doc.color || '#252525', paragraphSpacing: doc.paragraphSpacing ?? data.prefs.paragraphSpacing ?? 0.8 }); setSaveState('저장됨'); setView('editor'); setProfileOpen(false);
+    // 서버에서 막 불러온 글의 backendId/version을 기준으로 삼는다 (예전 값이 남아 있으면 버전 충돌).
+    if (doc.backendId != null) docMetaRef.current[doc.id] = { backendId: doc.backendId, version: doc.version };
+    else delete docMetaRef.current[doc.id];
+    selectedDocRef.current = doc.id;
+    setSelectedDoc(doc.id); setDraftFolder(doc.folder ?? null); setDraft({ title: doc.title === '제목 없음' ? '' : (doc.title || ''), body: doc.body || '<p><br></p>', page, viewMode: page === 'Letter' ? 'single' : (doc.viewMode || 'single'), visibility: doc.visibility || '비공개', marginTop: doc.marginTop ?? oldMargin, marginRight: doc.marginRight ?? oldMargin, marginBottom: doc.marginBottom ?? oldMargin, marginLeft: doc.marginLeft ?? oldMargin, firstLineIndent: doc.firstLineIndent ?? doc.contentJson?.attrs?.wbw?.layout?.firstLineIndent ?? true, font: uiFont(doc.font || data.prefs.font), size: doc.size || 16, spacing, line: doc.line || 1.9, color: doc.color || '#252525', paragraphSpacing: doc.paragraphSpacing ?? data.prefs.paragraphSpacing ?? 0.8 }); setSaveState('저장됨'); setEditorKey(key => key + 1); setView('editor'); setProfileOpen(false);
   }
   async function newDoc() {
+    // A pending autosave from the previous editor session must not finish after
+    // starting a new document and change which document is shown.
+    clearTimeout(timerRef.current);
+    timerRef.current = null;
+    setInlineFormat({});
+    setSaveState('저장됨');
     const doc = { id: crypto.randomUUID(), folder: activeFolder, title: '', body: '<p><br></p>', updated: Date.now(), visibility: '비공개', uploaded: false };
     setDraftFolder(activeFolder);
     showDocEditor(doc);
   }
-  async function saveDraft(next = draft) {
+  /* [수정 4] 저장 예약/즉시 저장: 모두 한 줄(chain)로 순서대로 실행하고, 예약한 시점의 문서 키를 같이 넘긴다. */
+  function scheduleSave(next) {
+    const docKey = selectedDocRef.current;
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      const run = saveChainRef.current.then(() => saveDraftRef.current(next, docKey));
+      saveChainRef.current = run.catch(() => {});
+    }, 900);
+  }
+  function flushSave(next = draft) {
+    const docKey = selectedDocRef.current;
+    clearTimeout(timerRef.current);
+    const run = saveChainRef.current.then(() => saveDraftRef.current(next, docKey));
+    saveChainRef.current = run.catch(() => {});
+    return run;
+  }
+  async function saveDraft(next = draft, docKey = selectedDocRef.current) {
     if (!hasBodyContent(next.body)) {
       clearTimeout(timerRef.current);
       setSaveState('저장됨');
@@ -792,8 +1051,11 @@ export default function App() {
     }
     setSaveState('저장 중');
     const now = Date.now();
+    // 새 글이 서버에 만들어진 뒤에는 예전 로컬 id를 서버 id로 바꿔서 쓴다.
+    const key = docAliasRef.current[docKey] || docKey;
     if (authUser) {
-      const doc = data.docs.find(item => item.id === selectedDoc);
+      const doc = data.docs.find(item => item.id === key);
+      const meta = docMetaRef.current[key] || { backendId: doc?.backendId, version: doc?.version };
       try {
         const oldMeta = doc?.contentJson?.attrs?.wbw || {};
         const content = htmlToTipTap(next.body, {
@@ -802,29 +1064,35 @@ export default function App() {
             ...oldMeta,
             authorNickname: data.prefs.nickname,
             layout: { page: next.page, viewMode: next.viewMode || 'single', marginTop: next.marginTop, marginRight: next.marginRight, marginBottom: next.marginBottom, marginLeft: next.marginLeft, firstLineIndent: next.firstLineIndent !== false },
-            style: { fontFamily: apiFont(next.font), fontSize: next.size, letterSpacing: `${next.spacing ?? 0}px`, lineHeight: next.line, paragraphSpacing: next.paragraphSpacing ?? data.prefs.paragraphSpacing ?? 0.8, color: next.color }
+            style: { fontFamily: apiFont(next.font), uiFontFamily: next.font, fontSize: next.size, letterSpacing: `${next.spacing ?? 0}px`, lineHeight: next.line, paragraphSpacing: next.paragraphSpacing ?? data.prefs.paragraphSpacing ?? 0.8, color: next.color }
           }
         });
         const documentFields = { title: next.title || '', body: next.body, preview: htmlToPlainText(next.body).split('\n')[0] || '', contentJson: content, page: next.page, viewMode: next.viewMode || 'single', marginTop: next.marginTop, marginRight: next.marginRight, marginBottom: next.marginBottom, marginLeft: next.marginLeft, firstLineIndent: next.firstLineIndent !== false, font: next.font, size: next.size, spacing: next.spacing, line: next.line, color: next.color, paragraphSpacing: next.paragraphSpacing ?? data.prefs.paragraphSpacing ?? 0.8, authorNickname: data.prefs.nickname };
-        if (!doc?.backendId) {
+        if (!meta.backendId) {
           const created = await createDocument({ title: next.title || '', ...(draftFolder ? { folderId: Number(draftFolder) } : {}), content });
-          const serverDoc = { ...doc, ...created, ...documentFields, id: String(created.id), backendId: created.id, folder: created.folderId == null ? null : String(created.folderId), title: created.title || next.title || '', version: created.version, created: Date.parse(created.createdAt || '') || now, updated: Date.parse(created.updatedAt || '') || now };
-          setData(current => ({ ...current, docs: [serverDoc, ...current.docs.filter(item => item.id !== selectedDoc)] }));
-          setSelectedDoc(String(created.id));
+          const newKey = String(created.id);
+          docAliasRef.current[key] = newKey;
+          docMetaRef.current[newKey] = { backendId: created.id, version: created.version };
+          delete docMetaRef.current[key];
+          const serverDoc = { ...doc, ...created, ...documentFields, id: newKey, backendId: created.id, folder: created.folderId == null ? null : String(created.folderId), title: created.title || next.title || '', version: created.version, created: Date.parse(created.createdAt || '') || now, updated: Date.parse(created.updatedAt || '') || now };
+          setData(current => ({ ...current, docs: [serverDoc, ...current.docs.filter(item => item.id !== key)] }));
+          // 지금 보고 있는 글일 때만 선택 id를 서버 id로 바꾼다. (에디터는 다시 열리지 않음)
+          if (selectedDocRef.current === key) { selectedDocRef.current = newKey; setSelectedDoc(newKey); }
           setSaveState('저장됨'); return created.id;
         } else {
-          const saved = await updateDocument(doc.backendId, { title: next.title || '', content, version: doc.version });
-          setData(current => ({ ...current, docs: current.docs.map(item => item.id === selectedDoc ? { ...item, ...documentFields, title: saved.title || next.title, version: saved.version, updated: Date.parse(saved.updatedAt || '') || now } : item) }));
+          const saved = await updateDocument(meta.backendId, { title: next.title || '', content, version: meta.version });
+          docMetaRef.current[key] = { backendId: meta.backendId, version: saved.version };
+          setData(current => ({ ...current, docs: current.docs.map(item => item.id === key ? { ...item, ...documentFields, title: saved.title || next.title, version: saved.version, updated: Date.parse(saved.updatedAt || '') || now } : item) }));
         }
         setSaveState('저장됨'); return true;
       } catch (error) { setSaveState('저장 실패'); setNotice(error.message || '서버에 저장하지 못했어요.'); return false; }
     }
     setData(d => {
       const savedFields = { title: next.title || '제목 없음', body: next.body, preview: htmlToPlainText(next.body).split('\n')[0] || '', page: next.page, viewMode: next.viewMode || 'single', visibility: next.visibility || '비공개', marginTop: next.marginTop, marginRight: next.marginRight, marginBottom: next.marginBottom, marginLeft: next.marginLeft, firstLineIndent: next.firstLineIndent !== false, font: next.font, size: next.size, spacing: next.spacing, line: next.line, paragraphSpacing: next.paragraphSpacing ?? d.prefs.paragraphSpacing ?? 0.8, color: next.color, theme: d.prefs.theme, updated: now };
-      const exists = d.docs.some(doc => doc.id === selectedDoc);
+      const exists = d.docs.some(doc => doc.id === key);
       return { ...d, docs: exists
-        ? d.docs.map(doc => doc.id === selectedDoc ? { ...doc, created: doc.created ?? doc.updated ?? now, ...savedFields } : doc)
-        : [{ id: selectedDoc, folder: draftFolder, visibility: '비공개', uploaded: false, created: now, ...savedFields }, ...d.docs] };
+        ? d.docs.map(doc => doc.id === key ? { ...doc, created: doc.created ?? doc.updated ?? now, ...savedFields } : doc)
+        : [{ id: key, folder: draftFolder, visibility: '비공개', uploaded: false, created: now, ...savedFields }, ...d.docs] };
     });
     setTimeout(() => setSaveState('저장됨'), 250);
     return true;
@@ -838,12 +1106,12 @@ export default function App() {
     if (key === 'viewMode' && draft.page === 'Letter') next.viewMode = 'single';
     setDraft(next); setSaveState('수정 중…');
     if (historyBefore) recordEditorChange(historyBefore, { ...historyBefore, defaults: { ...historyBefore.defaults, [key]: value } });
-    clearTimeout(timerRef.current); timerRef.current = setTimeout(() => saveDraft(next), 900);
+    scheduleSave(next);
   }
   function resetLayout() {
     const next = { ...draft, page: 'A4', viewMode: 'single', marginTop: 24, marginRight: 24, marginBottom: 24, marginLeft: 24, firstLineIndent: true, spacing: 0, line: 1.9, paragraphSpacing: data.prefs.paragraphSpacing ?? 0.8 };
     setDraft(next); setSaveState('수정 중…');
-    clearTimeout(timerRef.current); timerRef.current = setTimeout(() => saveDraft(next), 900);
+    scheduleSave(next);
   }
   function nodePath(root, node) {
     const path = [];
@@ -898,6 +1166,38 @@ export default function App() {
     const before = history.pending || history.last || captureEditorSnapshot();
     recordEditorChange(before);
     onBodyInput();
+    requestAnimationFrame(() => positionEmptyPlaceholder());
+  }
+
+  function positionEmptyPlaceholder(range = null) {
+    const editor = editorRef.current;
+    const placeholder = placeholderRef.current;
+    if (!editor || !placeholder || hasEditorInput(cleanEditorHtml(editor))) return;
+
+    const selection = window.getSelection();
+    const caretRange = range || (selection?.rangeCount && editor.contains(selection.anchorNode)
+      ? selection.getRangeAt(0)
+      : editorSelectionRef.current);
+    if (!caretRange?.collapsed || !editor.contains(caretRange.startContainer)) return;
+
+    const paper = editor.closest('.paper');
+    if (!paper) return;
+    const caretRect = caretRange.getBoundingClientRect();
+    const paperRect = paper.getBoundingClientRect();
+    const hasCaretX = Number.isFinite(caretRect.left)
+      && caretRect.left >= paperRect.left - 1
+      && caretRect.left <= paperRect.right + 1;
+    if (!hasCaretX) return;
+
+    const scale = geometry.double ? geometry.scale : 1;
+    const firstBlock = editor.querySelector(':scope > :not(.wbw-page-break)');
+    const indent = draft.firstLineIndent === false || !firstBlock
+      ? 0
+      : (Number.parseFloat(window.getComputedStyle(firstBlock).textIndent) || 0);
+    placeholder.style.left = `${Math.max(0, (caretRect.left - paperRect.left) / scale + indent + 2)}px`;
+    if (caretRect.height > 0 && Number.isFinite(caretRect.top) && caretRect.top >= paperRect.top - 1) {
+      placeholder.style.top = `${Math.max(0, (caretRect.top - paperRect.top) / scale)}px`;
+    }
   }
   function restoreEditorSnapshot(snapshot) {
     const editor = editorRef.current;
@@ -923,6 +1223,7 @@ export default function App() {
     selection?.removeAllRanges();
     selection?.addRange(range);
     editorSelectionRef.current = range.cloneRange();
+    positionEmptyPlaceholder(range);
     history.last = snapshot;
     history.pending = null;
     history.applying = false;
@@ -931,8 +1232,7 @@ export default function App() {
     const next = { ...draft, ...snapshot.defaults, body: snapshot.html };
     setDraft(next);
     setSaveState('수정 중…');
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => saveDraft(next), 900);
+    scheduleSave(next);
     requestAnimationFrame(() => layoutPagesRef.current?.());
   }
   function stepEditorHistory(direction) {
@@ -986,6 +1286,12 @@ export default function App() {
     if (!(event.ctrlKey || event.metaKey)) return;
     if (event.target instanceof Element && event.target.closest('input, select, textarea')) return;
     const key = event.key.toLowerCase();
+    if (key === 'u' && editor && event.target instanceof Node && editor.contains(event.target)) {
+      event.preventDefault();
+      event.stopPropagation();
+      exec('underline');
+      return;
+    }
     const direction = key === 'z' ? (event.shiftKey ? 'redo' : 'undo') : key === 'y' ? 'redo' : null;
     if (direction && stepEditorHistory(direction)) {
       event.preventDefault();
@@ -1005,6 +1311,7 @@ export default function App() {
     selection?.removeAllRanges();
     selection?.addRange(range);
     editorSelectionRef.current = range.cloneRange();
+    positionEmptyPlaceholder(range);
   }
   function handleEmptyEditorMouseDown(event) {
     const editor = editorRef.current;
@@ -1019,6 +1326,7 @@ export default function App() {
     selection?.removeAllRanges();
     selection?.addRange(range);
     editorSelectionRef.current = range.cloneRange();
+    positionEmptyPlaceholder(range);
   }
   function handleEditorMediaTransfer(event) {
     if (!transferContainsImageOrVideo(event.clipboardData || event.dataTransfer)) return;
@@ -1038,15 +1346,15 @@ export default function App() {
     setSaveState('수정 중…');
     const now = Date.now();
     const preview = htmlToPlainText(next.body).split('\n')[0] || '';
+    const docKey = selectedDocRef.current;   // 서버 id로 바뀐 뒤에도 항상 최신 id
     setData(current => {
       const optimistic = { title: next.title || '', body: next.body, preview, page: next.page, viewMode: next.viewMode, marginTop: next.marginTop, marginRight: next.marginRight, marginBottom: next.marginBottom, marginLeft: next.marginLeft, firstLineIndent: next.firstLineIndent !== false, font: next.font, size: next.size, spacing: next.spacing, line: next.line, paragraphSpacing: next.paragraphSpacing ?? data.prefs.paragraphSpacing ?? 0.8, color: next.color, updated: now };
-      const exists = current.docs.some(doc => doc.id === selectedDoc);
+      const exists = current.docs.some(doc => doc.id === docKey);
       return { ...current, docs: exists
-        ? current.docs.map(doc => doc.id === selectedDoc ? { ...doc, ...optimistic } : doc)
-        : [{ id: selectedDoc, folder: draftFolder, visibility: '비공개', uploaded: false, created: now, ...optimistic }, ...current.docs] };
+        ? current.docs.map(doc => doc.id === docKey ? { ...doc, ...optimistic } : doc)
+        : [{ id: docKey, folder: draftFolder, visibility: '비공개', uploaded: false, created: now, ...optimistic }, ...current.docs] };
     });
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => saveDraft(next), 900);
+    scheduleSave(next);
   }
   function applyTextColor(color) {
     const selection = window.getSelection();
@@ -1054,7 +1362,7 @@ export default function App() {
       ? selection.getRangeAt(0).cloneRange()
       : editorSelectionRef.current;
     if (!selectedRange || selectedRange.collapsed || !editorRef.current?.contains(selectedRange.commonAncestorContainer)) {
-      applyWholeDocumentStyle('color', color, { color });
+      applyWholeDocumentStyle('color', color);
       return;
     }
     applyStyleToRange(selectedRange, { color });
@@ -1115,15 +1423,107 @@ export default function App() {
     }
     document.execCommand(command, false, value);
     history.transaction = false;
-    preserveEditorRange(range);
+    // execCommand may split/wrap the selected text nodes. Reapplying the old
+    // Range here can shrink a multi-paragraph selection, so keep the live range.
+    rememberEditorSelection(true);
     recordEditorChange(before);
     onBodyInput();
+  }
+  const ALIGN_COMMANDS = { justifyLeft: 'left', justifyCenter: 'center', justifyRight: 'right', justifyFull: 'justify' };
+
+  function applyAlign(command) {
+    const editor = editorRef.current;
+    const align = ALIGN_COMMANDS[command];
+    if (!editor || !align) return;
+    const selection = window.getSelection();
+    const range = selection?.rangeCount && !selection.isCollapsed && editor.contains(selection.anchorNode)
+      ? selection.getRangeAt(0).cloneRange()
+      : editorSelectionRef.current;
+    const before = captureEditorSnapshot();
+    const blocks = [...editor.children].filter(block => !block.classList.contains('wbw-page-break'));
+    // 선택 영역이 있으면 걸친 문단만, 선택이 없으면(커서만 있으면) 문서 전체
+    const targets = range && !range.collapsed && editor.contains(range.commonAncestorContainer)
+      ? blocks.filter(block => range.intersectsNode(block))
+      : blocks;
+    targets.forEach(block => {
+      if (align === 'left') block.style.removeProperty('text-align');
+      else block.style.textAlign = align;
+      if (!block.getAttribute('style')) block.removeAttribute('style');
+    });
+    editor.focus({ preventScroll: true });
+    if (range && editor.contains(range.commonAncestorContainer)) {
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }
+    rememberEditorSelection(true);
+    recordEditorChange(before);
+    onBodyInput();
+  }
+  function readSelectionFormat(range) {
+    const editor = editorRef.current;
+    if (!editor || !range || !editor.contains(range.commonAncestorContainer)) return {};
+    const samples = [];
+    if (range.collapsed) {
+      let node = range.startContainer;
+      if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+      else {
+        const child = node.childNodes?.[range.startOffset] || node.childNodes?.[range.startOffset - 1];
+        if (child) node = child.nodeType === Node.TEXT_NODE ? child.parentElement : child;
+      }
+      const element = node?.nodeType === Node.ELEMENT_NODE ? node : editor;
+      samples.push({ element, style: window.getComputedStyle(element), weight: 1 });
+    } else {
+      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (!node.nodeValue?.length || !range.intersectsNode(node)) continue;
+        const element = node.parentElement || editor;
+        samples.push({ element, style: window.getComputedStyle(element), weight: node.nodeValue.length });
+      }
+    }
+    if (!samples.length) samples.push({ element: editor, style: window.getComputedStyle(editor), weight: 1 });
+    const same = getter => {
+      const values = samples.map(sample => getter(sample.style, sample.element));
+      return values.every(value => value === values[0]) ? values[0] : undefined;
+    };
+    const colorToHex = value => {
+      const match = value.match(/rgba?\((\d+)\D+(\d+)\D+(\d+)/i);
+      return match ? `#${match.slice(1, 4).map(channel => Number(channel).toString(16).padStart(2, '0')).join('')}` : value;
+    };
+    const fontCounts = new Map();
+    for (const sample of samples) {
+      const family = uiFont(sample.style.fontFamily);
+      fontCounts.set(family, (fontCounts.get(family) || 0) + sample.weight);
+    }
+    const rankedFonts = [...fontCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const fontFamily = rankedFonts.length === 1 || rankedFonts[0]?.[1] > rankedFonts[1]?.[1]
+      ? rankedFonts[0]?.[0]
+      : undefined;
+    const fontSize = same(style => String(Math.round(Number.parseFloat(style.fontSize) || draft.size)));
+    const color = same(style => colorToHex(style.color));
+    const textAlign = same(style => style.textAlign === 'start' ? 'left' : style.textAlign === 'end' ? 'right' : style.textAlign);
+    return {
+      ...(fontFamily ? { font: fontFamily } : {}),
+      ...(fontSize ? { size: Number(fontSize) } : {}),
+      ...(color ? { color } : {}),
+      ...(textAlign ? { align: textAlign } : {}),
+      bold: samples.every(({ style }) => Number.parseInt(style.fontWeight, 10) >= 600 || style.fontWeight === 'bold'),
+      italic: samples.every(({ style }) => style.fontStyle === 'italic' || style.fontStyle === 'oblique'),
+      underline: samples.every(({ element, style }) => {
+        // text-decoration is not inherited: a nested span can compute to
+        // "none" even while an ancestor <u> is visibly underlined.
+        for (let current = element; current && current !== editor; current = current.parentElement) {
+          if (window.getComputedStyle(current).textDecorationLine?.includes('underline')) return true;
+        }
+        return style.textDecorationLine?.includes('underline') || false;
+      })
+    };
   }
   function rememberEditorSelection(allowCollapsed = false) {
     const selection = window.getSelection();
     if (selection?.rangeCount && editorRef.current?.contains(selection.anchorNode) && (allowCollapsed || !selection.isCollapsed)) {
       editorSelectionRef.current = selection.getRangeAt(0).cloneRange();
-      if (allowCollapsed) setInlineFormat({});
+      setInlineFormat(readSelectionFormat(editorSelectionRef.current));
     }
   }
   function preserveEditorRange(range, focusEditor = false) {
@@ -1148,22 +1548,62 @@ export default function App() {
       selection?.addRange(savedRange);
     });
   }
-  function applyWholeDocumentStyle(key, value, styles) {
-    const editor = editorRef.current;
-    if (!editor) { changeDraft(key, value); return; }
-    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-    let hasText = false;
-    while (walker.nextNode()) {
-      if (walker.currentNode.nodeValue?.length) { hasText = true; break; }
+  /* [수정 1] 커서 위치를 "몇 번째 블록의 몇 번째 글자"로 저장/복원한다.
+     텍스트 노드를 옮기거나 합쳐도 Range 객체와 달리 위치가 무너지지 않는다. */
+  function saveCaret(editor, range) {
+    if (!range || !editor.contains(range.startContainer)) return null;
+    let block = range.startContainer;
+    while (block && block.parentNode !== editor) block = block.parentNode;
+    if (!block) return null;
+    const pre = document.createRange();
+    pre.selectNodeContents(block);
+    pre.setEnd(range.startContainer, range.startOffset);
+    return { index: Array.prototype.indexOf.call(editor.children, block), offset: pre.toString().length };
+  }
+  function restoreCaret(editor, saved) {
+    const range = document.createRange();
+    const block = saved && editor.children[saved.index];
+    if (!block) { range.selectNodeContents(editor); range.collapse(false); return range; }
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let remaining = saved.offset;
+    let node;
+    while ((node = walker.nextNode())) {
+      if (remaining <= node.nodeValue.length) { range.setStart(node, remaining); range.collapse(true); return range; }
+      remaining -= node.nodeValue.length;
     }
-    if (!hasText) { changeDraft(key, value); return; }
-    const restoreRange = editorSelectionRef.current && editor.contains(editorSelectionRef.current.commonAncestorContainer)
-      ? editorSelectionRef.current.cloneRange()
-      : null;
-    const wholeDocument = document.createRange();
-    wholeDocument.selectNodeContents(editor);
-    applyStyleToRange(wholeDocument, styles, false, { key, value }, restoreRange);
+    range.selectNodeContents(block);
+    range.collapse(saved.offset === 0);
+    return range;
+  }
+  /* 선택 없이 글꼴/크기/색을 바꿀 때: 기존 인라인 값을 정리하고 문서 기본값을 바꾼다. */
+  function applyWholeDocumentStyle(key, value) {
+    const editor = editorRef.current;
+    if (!editor || !editor.textContent.length) { changeDraft(key, value); return; }
+    const cssName = key === 'font' ? 'font-family' : key === 'size' ? 'font-size' : 'color';
+    const before = captureEditorSnapshot();
+    const caret = saveCaret(editor, editorSelectionRef.current);
+
+    editor.querySelectorAll('[style], font').forEach(element => {
+      element.style.removeProperty(cssName);
+      if (element.tagName === 'FONT') element.removeAttribute(key === 'font' ? 'face' : key === 'size' ? 'size' : 'color');
+      if (!element.getAttribute('style')) element.removeAttribute('style');
+      if (!element.attributes.length && ['SPAN', 'FONT'].includes(element.tagName)) element.replaceWith(...element.childNodes);
+    });
+    editor.normalize();
+
+    // [수정 2] 포커스를 select가 아니라 에디터로 돌려준다.
+    const range = restoreCaret(editor, caret);
+    editor.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    editorSelectionRef.current = range.cloneRange();
+
+    const after = captureEditorSnapshot();
+    after.defaults[key] = value;
+    recordEditorChange(before, after);
     setInlineFormat({});
+    onBodyInput({ [key]: value });
   }
   function changeFont(font) {
     const selection = window.getSelection();
@@ -1171,10 +1611,37 @@ export default function App() {
       ? selection.getRangeAt(0).cloneRange()
       : editorSelectionRef.current;
     if (!range || range.collapsed || !editorRef.current?.contains(range.commonAncestorContainer)) {
-      applyWholeDocumentStyle('font', font, { fontFamily: font });
+      applyWholeDocumentStyle('font', font);
       return;
     }
-    applyStyleToRange(range, { fontFamily: font });
+    const textWalker = document.createTreeWalker(editorRef.current, NodeFilter.SHOW_TEXT);
+    let hasText = false;
+    let coversWholeEditor = true;
+    while (textWalker.nextNode()) {
+      const textNode = textWalker.currentNode;
+      if (!textNode.nodeValue?.length) continue;
+      hasText = true;
+      try {
+        if (range.comparePoint(textNode, 0) !== 0 || range.comparePoint(textNode, textNode.nodeValue.length) !== 0) {
+          coversWholeEditor = false;
+          break;
+        }
+      } catch {
+        coversWholeEditor = false;
+        break;
+      }
+    }
+    coversWholeEditor = hasText && coversWholeEditor;
+    if (coversWholeEditor) {
+      // When every character is selected, make the chosen face the document
+      // default too, so the toolbar still shows it after the selection clears.
+      applyWholeDocumentStyle('font', font);
+      return;
+    }
+    // [수정 5] 인라인 글꼴에도 대체 글꼴을 함께 넣는다.
+    applyStyleToRange(range, {
+      fontFamily: cssFontStackFor(font),
+    });
     setInlineFormat(current => ({ ...current, font }));
   }
   function changeFontSize(size) {
@@ -1184,7 +1651,7 @@ export default function App() {
       ? selection.getRangeAt(0).cloneRange()
       : editorSelectionRef.current;
     if (!range || range.collapsed || !editorRef.current?.contains(range.commonAncestorContainer)) {
-      changeDraft('size', size);
+      applyWholeDocumentStyle('size', size);
       return;
     }
     applyStyleToRange(range, { fontSize: `${size}px` }, true);
@@ -1256,9 +1723,8 @@ export default function App() {
     setModal('');
     if (authUser && mode === 'server') {
       try {
-        clearTimeout(timerRef.current);
-        const saved = await saveDraft(draft);
-        const documentId = currentDoc?.backendId ?? (typeof saved === 'number' || typeof saved === 'string' ? saved : null);
+        const saved = await flushSave(draft);
+        const documentId = docMetaRef.current[selectedDocRef.current]?.backendId ?? currentDoc?.backendId ?? (typeof saved === 'number' || typeof saved === 'string' ? saved : null);
         if (!documentId) throw new Error('PDF로 내보내려면 먼저 글을 입력하고 저장해 주세요.');
         const blob = await downloadDocumentPdf(documentId, {
           pageSize: draft.page === 'Letter' ? 'LETTER' : draft.page,
@@ -1291,22 +1757,119 @@ export default function App() {
   function doSignOut() {
     signOut().catch(() => {}); nicknameUserIdRef.current = null; setAuthUser(null); setPreviewMode(false); setProfileOpen(false); setView('library'); setNotice('로그아웃했어요.');
   }
-  async function shareDoc() {
-    if (!currentDoc) return;
-    if (authUser && currentDoc.backendId) {
-      try {
-        const existingShares = await getShares(currentDoc.backendId);
-        const existing = existingShares.find(item => item.enabled);
-        const share = existing || await createShare(currentDoc.backendId, draft.visibility === '비밀번호 보호' && passwordDraft ? { password: passwordDraft } : {});
-        await navigator.clipboard.writeText(share.url);
-        setData(d => ({ ...d, docs: d.docs.map(doc => doc.id === currentDoc.id ? { ...doc, uploaded: true, share, visibility: share.passwordProtected ? '비밀번호 보호' : '링크 공개' } : doc) }));
-        setNotice('공유 링크를 복사했어요.');
-      } catch (error) { setNotice(error.message || '공유 링크를 만들지 못했어요.'); }
+  const findActiveShare = shares => shares.find(s => s.enabled && (!s.expiresAt || Date.parse(s.expiresAt) > Date.now()));
+
+  function patchDocByBackendId(backendId, fields) {
+    setData(d => ({ ...d, docs: d.docs.map(doc => (doc.backendId === backendId || doc.id === String(backendId)) ? { ...doc, ...fields } : doc) }));
+  }
+
+  async function ensureBackendId() {
+    const known = docMetaRef.current[selectedDocRef.current]?.backendId;
+    if (known) return known;
+    const saved = await flushSave(draft);
+    return docMetaRef.current[selectedDocRef.current]?.backendId
+      ?? ((typeof saved === 'number' || typeof saved === 'string') ? saved : null);
+  }
+
+  async function openUploadModal() {
+    if (!hasBodyContent(draft.body)) { setNotice('본문이 비어 있는 글은 업로드할 수 없어요.'); return; }
+    setModal('upload');
+    setShareState({ loading: true, share: null });
+
+    if (!authUser) {
+      const visibility = draft.visibility === '비공개' ? '링크 공개' : draft.visibility;
+      changeDraft('visibility', visibility);
+      setData(d => ({ ...d, docs: d.docs.map(doc => doc.id === selectedDocRef.current ? { ...doc, uploaded: true, visibility } : doc) }));
+      setShareState({ loading: false, share: { url: `${window.location.origin}/share/${selectedDocRef.current}` } });
       return;
     }
-    const url = `${window.location.origin}/share/${currentDoc.id}`;
-    try { await navigator.clipboard.writeText(url); setNotice('공유 링크를 복사했어요. 실제 링크 권한 검증은 백엔드 연결 후 동작합니다.'); }
-    catch { setNotice('공유 링크 권한 검증은 백엔드 연결 후 동작합니다.'); }
+    try {
+      const backendId = await ensureBackendId();
+      if (!backendId) throw new Error('글을 저장하지 못해 링크를 만들 수 없어요.');
+      const share = findActiveShare(await getShares(backendId)) || await createShare(backendId, {});
+      const visibility = share.passwordProtected ? '비밀번호 보호' : '링크 공개';
+      setDraft(current => ({ ...current, visibility }));
+      patchDocByBackendId(backendId, { uploaded: true, share, visibility, authorNickname: data.prefs.nickname });
+      setShareState({ loading: false, share });
+    } catch (error) {
+      setShareState({ loading: false, share: null });
+      setNotice(error.message || '공유 링크를 만들지 못했어요.');
+    }
+  }
+
+  async function changeVisibility(value) {
+    setDraft(current => ({ ...current, visibility: value }));
+    if (value !== '비밀번호 보호') setPasswordDraft('');
+
+    if (!authUser) {
+      const uploaded = value !== '비공개';
+      setData(d => ({ ...d, docs: d.docs.map(doc => doc.id === selectedDocRef.current ? { ...doc, uploaded, visibility: value } : doc) }));
+      setShareState({ loading: false, share: value === '링크 공개' ? { url: `${window.location.origin}/share/${selectedDocRef.current}` } : null });
+      return;
+    }
+    setShareState(current => ({ ...current, loading: true }));
+    try {
+      const backendId = await ensureBackendId();
+      if (!backendId) throw new Error('글을 먼저 저장해 주세요.');
+      const shares = await getShares(backendId);
+
+      if (value === '비공개' || value === '비밀번호 보호') {
+        await Promise.all(shares.filter(s => s.enabled).map(s => updateShare(s.id, { enabled: false })));
+        patchDocByBackendId(backendId, { uploaded: false, share: null, visibility: value });
+        setShareState({ loading: false, share: null });
+        if (value === '비공개') setToastNotice('비공개로 바꿨어요. 이전 링크는 더 이상 열리지 않아요.');
+        return;
+      }
+
+      let share = findActiveShare(shares) || await createShare(backendId, {});
+      if (share.passwordProtected) share = await updateShare(share.id, { removePassword: true });
+      patchDocByBackendId(backendId, { uploaded: true, share, visibility: '링크 공개' });
+      setShareState({ loading: false, share });
+    } catch (error) {
+      setShareState(current => ({ ...current, loading: false }));
+      setNotice(error.message || '공개 설정을 바꾸지 못했어요.');
+    }
+  }
+
+  async function copyShareLink() {
+    const url = shareState.share?.url;
+    if (!url) return;
+    try { await navigator.clipboard.writeText(url); setToastNotice('공유 링크를 복사했어요.'); }
+    catch { setNotice('클립보드에 복사하지 못했어요.'); }
+  }
+
+  async function saveUpload() {
+    if (!hasBodyContent(draft.body)) { setNotice('본문이 비어 있는 글은 저장하거나 업로드할 수 없어요.'); return; }
+    if (draft.visibility === '비밀번호 보호' && !passwordDraft.trim() && !currentDoc?.share?.passwordProtected) { setNotice('열람 비밀번호를 입력해 주세요.'); return; }
+    if (!draft.title.trim()) { setNotice('업로드할 글 제목을 입력해 주세요.'); return; }
+    const savedDocumentId = await flushSave(draft);
+    const backendDocId = docMetaRef.current[selectedDocRef.current]?.backendId ?? currentDoc?.backendId ?? (typeof savedDocumentId === 'number' || typeof savedDocumentId === 'string' ? savedDocumentId : null);
+    if (authUser && backendDocId) {
+      try {
+        const shares = await getShares(backendDocId);
+        const activeShare = findActiveShare(shares);
+        if (draft.visibility === '비공개') {
+          if (activeShare) await updateShare(activeShare.id, { enabled: false });
+          setData(d => ({ ...d, docs: d.docs.map(doc => doc.backendId === backendDocId || doc.id === String(backendDocId) ? { ...doc, uploaded: false, visibility: '비공개', authorNickname: d.prefs.nickname } : doc) }));
+          setShareState({ loading: false, share: null }); // ★ 추가: 링크 표시 제거
+        } else {
+          let share;
+          if (activeShare) {
+            const changes = {};
+            if (draft.visibility === '비밀번호 보호' && passwordDraft.trim()) changes.password = passwordDraft;
+            if (draft.visibility === '링크 공개' && activeShare.passwordProtected) changes.removePassword = true;
+            share = Object.keys(changes).length ? await updateShare(activeShare.id, changes) : activeShare;
+          } else {
+            share = await createShare(backendDocId, draft.visibility === '비밀번호 보호' ? { password: passwordDraft } : {});
+          }
+          setData(d => ({ ...d, docs: d.docs.map(doc => doc.backendId === backendDocId || doc.id === String(backendDocId) ? { ...doc, uploaded: true, share, visibility: share.passwordProtected ? '비밀번호 보호' : '링크 공개', authorNickname: d.prefs.nickname } : doc) }));
+          setShareState({ loading: false, share }); // ★ 추가: 새로 만든/갱신된 링크 표시
+        }
+      } catch (error) { setNotice(error.message || '공유 글을 게시하지 못했어요.'); return; }
+    } else setData(d => ({ ...d, docs: d.docs.map(doc => doc.id === selectedDoc || (authUser && doc.backendId === backendDocId) ? { ...doc, uploaded: draft.visibility !== '비공개', sharePassword: draft.visibility === '비밀번호 보호' ? passwordDraft : '', visibility: draft.visibility || '비공개', authorNickname: d.prefs.nickname, theme: d.prefs.theme } : doc) }));
+    setPasswordDraft('');
+    setNotice('글을 업로드했어요.');
+    if (draft.visibility !== '비밀번호 보호') setModal('');
   }
   async function openDocFromList(doc) {
     if (authUser && doc.backendId) {
@@ -1340,35 +1903,6 @@ export default function App() {
     }
     if (sharePasswordInput === sharedDoc?.sharePassword) setSharePasswordVerified(true);
     else setNotice('비밀번호가 맞지 않아요.');
-  }
-  async function saveUpload() {
-    if (!hasBodyContent(draft.body)) { setNotice('본문이 비어 있는 글은 저장하거나 업로드할 수 없어요.'); return; }
-    if (draft.visibility === '비밀번호 보호' && !passwordDraft.trim() && !currentDoc?.share?.passwordProtected) { setNotice('열람 비밀번호를 입력해 주세요.'); return; }
-    if (!draft.title.trim()) { setNotice('업로드할 글 제목을 입력해 주세요.'); return; }
-    const savedDocumentId = await saveDraft();
-    const backendDocId = currentDoc?.backendId ?? (typeof savedDocumentId === 'number' || typeof savedDocumentId === 'string' ? savedDocumentId : null);
-    if (authUser && backendDocId) {
-      try {
-        const shares = await getShares(backendDocId);
-        const activeShare = shares.find(item => item.enabled && (!item.expiresAt || Date.parse(item.expiresAt) > Date.now()));
-        if (draft.visibility === '비공개') {
-          if (activeShare) await updateShare(activeShare.id, { enabled: false });
-          setData(d => ({ ...d, docs: d.docs.map(doc => doc.backendId === backendDocId || doc.id === String(backendDocId) ? { ...doc, uploaded: false, visibility: '비공개', authorNickname: d.prefs.nickname } : doc) }));
-        } else {
-          let share;
-          if (activeShare) {
-            const changes = {};
-            if (draft.visibility === '비밀번호 보호' && passwordDraft.trim()) changes.password = passwordDraft;
-            if (draft.visibility === '링크 공개' && activeShare.passwordProtected) changes.removePassword = true;
-            share = Object.keys(changes).length ? await updateShare(activeShare.id, changes) : activeShare;
-          } else {
-            share = await createShare(backendDocId, draft.visibility === '비밀번호 보호' ? { password: passwordDraft } : {});
-          }
-          setData(d => ({ ...d, docs: d.docs.map(doc => doc.backendId === backendDocId || doc.id === String(backendDocId) ? { ...doc, uploaded: true, share, visibility: share.passwordProtected ? '비밀번호 보호' : '링크 공개', authorNickname: d.prefs.nickname } : doc) }));
-        }
-      } catch (error) { setNotice(error.message || '공유 글을 게시하지 못했어요.'); return; }
-    } else setData(d => ({ ...d, docs: d.docs.map(doc => doc.id === selectedDoc || (authUser && doc.backendId === backendDocId) ? { ...doc, uploaded: draft.visibility !== '비공개', sharePassword: draft.visibility === '비밀번호 보호' ? passwordDraft : '', visibility: draft.visibility || '비공개', authorNickname: d.prefs.nickname, theme: d.prefs.theme } : doc) }));
-    setModal(''); setPasswordDraft(''); setNotice('글을 업로드했어요.');
   }
   const folderLabel = folder => folder?.name || '모든 글';
   function folderPath(folderId) {
@@ -1425,7 +1959,7 @@ export default function App() {
     ? { width: (geometry.sheetW * 2 + geometry.gap) * geometry.scale, height: paperHeight * geometry.scale }
     : { width: geometry.sheetW };
   const paperInlineStyle = {
-    ...paperStyle(draft),
+    ...paperStyle(draft, geometry.sheetW, cssFontStackFor(draft.font)),
     '--sheet-w': `${geometry.sheetW}px`,
     '--sheet-h': `${geometry.sheetH}px`,
     '--page-gap': `${geometry.gap}px`,
@@ -1456,30 +1990,77 @@ export default function App() {
     </section>}
 
     {view === 'editor' && <section className="editor-page" onKeyDownCapture={handleEditorKeyDown}>
-      <div className="editor-top"><button className="back-link" onClick={()=>{clearTimeout(timerRef.current);saveDraft();setView('library')}}><ArrowLeft size={17}/>내 서재</button><div className="editor-breadcrumb">{folderLabel(data.folders.find(f=>f.id===draftFolder))}<ChevronRight size={14}/><span>{draft.title || '새 글'}</span></div><div className="editor-user"><span className="save-label"><i className={saveState==='저장됨'?'saved':''}/>{saveState}</span></div></div>
-      <div className="toolbar" onMouseDownCapture={event=>{rememberEditorSelection();if(event.target.closest('button'))event.preventDefault();}}><div className="tool-group"><label className="select-wrap"><select value={draft.page} onChange={e=>changeDraft('page',e.target.value)}><option>A4</option><option>A5</option><option>Letter</option></select><ChevronDown size={13}/></label><button className="toolbar-text" onClick={()=>setModal('layout')}>레이아웃</button></div><span className="tool-divider"/><div className="tool-group"><label className="select-wrap font-select"><select value={inlineFormat.font || draft.font} onChange={e=>changeFont(e.target.value)}><option>Pretendard</option><option>Georgia</option><option>바탕</option><option>맑은 고딕</option><option>serif</option></select><ChevronDown size={13}/></label><label className="numeric-toolbar"><input type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={e=>{const raw=e.target.value;setSizeInput(raw);const value=Number(raw);if(raw!==''&&Number.isFinite(value)&&value>=1&&value<=72)changeFontSize(value);}} onBlur={()=>{const value=Number(sizeInput);if(sizeInput===''||!Number.isFinite(value)||value<1||value>72)setSizeInput(String(inlineFormat.size??draft.size));restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄" onClick={()=>exec('underline')}><Underline size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group"><IconButton title="왼쪽 정렬" onClick={()=>exec('justifyLeft')}><AlignLeft size={17}/></IconButton><IconButton title="가운데 정렬" onClick={()=>exec('justifyCenter')}><AlignCenter size={17}/></IconButton><IconButton title="오른쪽 정렬" onClick={()=>exec('justifyRight')}><AlignRight size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group layout-tweaks"><button className="toolbar-text" onClick={()=>setModal('layout')}>자간 · 줄 간격</button></div><div className="toolbar-spacer"/></div>
-      <div className="writing-workspace" ref={workspaceRef}><div className={`paper-wrap ${geometry.double?'paper-wrap-double':''}`} style={wrapStyle}><div className={`paper ${draft.page === 'Letter' ? 'paper-letter' : 'paper-paged'} ${geometry.double?'paper-spread':''} ${geometry.double && pageCount % 2 === 1 ? 'paper-odd' : ''} ${draft.firstLineIndent===false?'':'first-line-indent'}`} style={paperInlineStyle} onMouseDown={handlePaperMouseDown}><div ref={editorRef} className="prose-editor" contentEditable spellCheck={false} suppressContentEditableWarning onBeforeInput={handleEditorBeforeInput} onInput={handleEditorInput} onPaste={handleEditorMediaTransfer} onDragOver={handleEditorDragOver} onDrop={handleEditorMediaTransfer} onMouseDown={handleEmptyEditorMouseDown} onMouseUp={()=>rememberEditorSelection(true)} onKeyUp={()=>rememberEditorSelection(true)} /><span className={`editor-placeholder${draft.firstLineIndent === false ? '' : ' editor-placeholder-indented'}`} aria-hidden="true" hidden={hasEditorInput(draft.body)}>이곳에서 글을 시작하세요.</span></div></div></div>
-      <footer className="editor-footer editor-bottom-bar"><div className="editor-counts" style={{ columnGap: 18 }}><span>공백 포함 <b><i>{countChars(draft.body).length.toLocaleString('ko-KR')}</i><span>자</span></b></span><span style={{ marginLeft: 18 }}>공백 미포함 <b><i>{countChars(draft.body).replace(/\s/g,'').length.toLocaleString('ko-KR')}</i><span>자</span></b></span></div><div className="editor-bottom-actions" style={{ gap: 18 }}><button className="button button-light share-button" onClick={()=>setModal('upload')}><Share2 size={15}/>업로드</button><button className="button button-dark export-button" style={{ marginLeft: 18 }} onClick={()=>setModal('export')}><Download size={15}/>내보내기</button></div></footer>
+      <div className="editor-top"><button className="back-link" onClick={()=>{flushSave(draft);setView('library')}}><ArrowLeft size={17}/>내 서재</button><div className="editor-breadcrumb">{folderLabel(data.folders.find(f=>f.id===draftFolder))}<ChevronRight size={14}/><span>{draft.title || '새 글'}</span></div><div className="editor-user"><span className="save-label"><i className={saveState==='저장됨'?'saved':''}/>{saveState}</span></div></div>
+      <div className="toolbar" onMouseDownCapture={event=>{rememberEditorSelection();if(event.target.closest('button'))event.preventDefault();}}><div className="tool-group"><label className="select-wrap"><select value={draft.page} onChange={e=>changeDraft('page',e.target.value)}><option>A4</option><option>A5</option><option>Letter</option></select><ChevronDown size={13}/></label><button className="toolbar-text" onClick={()=>setModal('layout')}>레이아웃</button></div><span className="tool-divider"/><div className="tool-group"><label className="select-wrap font-select">
+
+        <select
+          style={{ fontFamily: cssFontStackFor(inlineFormat.font || draft.font) }}
+          value={inlineFormat.font || draft.font}
+          onChange={e => changeFont(e.target.value)}
+        >
+          {fontOptions(pdfFontCatalog).map(option => <option key={option.family} value={option.family} style={{ fontFamily: cssFontStackFor(option.family) }}>{option.label}</option>)}
+        </select>
+
+        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={e=>setSizeInput(e.target.value)} onBlur={()=>{const value=Number(sizeInput);if(sizeInput!==''&&Number.isFinite(value)&&value>=1&&value<=72)changeFontSize(value);else setSizeInput(String(inlineFormat.size??draft.size));restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
+
+        <IconButton title="왼쪽 정렬" active={inlineFormat.align==='left'} onClick={()=>applyAlign('justifyLeft')}><AlignLeft size={17}/></IconButton>
+        <IconButton title="가운데 정렬" active={inlineFormat.align==='center'} onClick={()=>applyAlign('justifyCenter')}><AlignCenter size={17}/></IconButton>
+        <IconButton title="오른쪽 정렬" active={inlineFormat.align==='right'} onClick={()=>applyAlign('justifyRight')}><AlignRight size={17}/></IconButton>
+        <IconButton title="양쪽 정렬" active={inlineFormat.align==='justify'} onClick={()=>applyAlign('justifyFull')}><AlignJustify size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group layout-tweaks"><button className="toolbar-text" onClick={()=>setModal('layout')}>자간 · 줄 간격</button></div><div className="toolbar-spacer"/></div>
+      <div className="writing-workspace" ref={workspaceRef}><div className={`paper-wrap ${geometry.double?'paper-wrap-double':''}`} style={wrapStyle}><div className={`paper ${draft.page === 'Letter' ? 'paper-letter' : 'paper-paged'} ${geometry.double?'paper-spread':''} ${geometry.double && pageCount % 2 === 1 ? 'paper-odd' : ''} ${draft.firstLineIndent===false?'':'first-line-indent'}`} style={paperInlineStyle} onMouseDown={handlePaperMouseDown}><div ref={editorRef} className="prose-editor" contentEditable spellCheck={false} suppressContentEditableWarning onBeforeInput={handleEditorBeforeInput} onInput={handleEditorInput} onPaste={handleEditorMediaTransfer} onDragOver={handleEditorDragOver} onDrop={handleEditorMediaTransfer} onMouseDown={handleEmptyEditorMouseDown} onMouseUp={()=>rememberEditorSelection(true)} onKeyUp={()=>rememberEditorSelection(true)} /><span ref={placeholderRef} className={`editor-placeholder${draft.firstLineIndent === false ? '' : ' editor-placeholder-indented'}`} aria-hidden="true" hidden={hasEditorInput(draft.body)}>이곳에서 글을 시작하세요.</span></div></div></div>
+      <footer className="editor-footer editor-bottom-bar"><div className="editor-counts" style={{ columnGap: 18 }}><span>공백 포함 <b><i>{countChars(draft.body).length.toLocaleString('ko-KR')}</i><span>자</span></b></span><span style={{ marginLeft: 18 }}>공백 미포함 <b><i>{countChars(draft.body).replace(/\s/g,'').length.toLocaleString('ko-KR')}</i><span>자</span></b></span></div><div className="editor-bottom-actions" style={{ gap: 12 }}>
+        <button className="button button-light share-button" onClick={openUploadModal}><Share2 size={15}/>업로드</button>
+        <button className="button button-dark export-button" onClick={()=>setModal('export')}><Download size={15}/>내보내기</button></div></footer>
     </section>}
 
     {profileOpen && <><div className="drawer-scrim" onClick={()=>setProfileOpen(false)}/><aside className="profile-drawer"><header className="drawer-head"><span className="eyebrow">ACCOUNT</span><IconButton title="닫기" onClick={()=>setProfileOpen(false)}><X size={18}/></IconButton></header><div className="profile-summary"><div className="profile-avatar">{(data.prefs.nickname || 'W').slice(0,1)}</div><h2>{data.prefs.nickname}</h2><p>{authUser?.email || '로컬 미리보기 계정'}</p><span className="profile-tag">WBW WRITER</span></div><div className="drawer-rule"/><button className="drawer-link" onClick={()=>{setProfileOpen(false);setView('library')}}><BookOpen size={18}/><span>내 서재</span><ChevronRight size={16}/></button><button className="drawer-link" onClick={()=>{setProfileOpen(false);setSettingsOpen(true)}}><Settings size={18}/><span>환경 설정</span><ChevronRight size={16}/></button><div className="drawer-bottom"><p>나만의 문장을 쓰는 공간</p><button className="logout-button" onClick={doSignOut}><LogOut size={16}/>로그아웃</button></div></aside></>}
 
-    {settingsOpen && <Modal title="환경 설정" close={()=>setSettingsOpen(false)} wide><div className="settings-body"><section className="settings-section"><div><h3>테마 색상</h3><p>서재의 분위기를 선택해요.</p></div><div className="theme-options">{[['sky','하늘','#dceefa'],['white','하양','#fff'],['black','검정','#292929'],['gray','회색','#d6d6d6'],['sand','베이지','#eee6d9']].map(([id,label,color])=><button className={`theme-option ${data.prefs.theme===id?'chosen':''}`} key={id} onClick={()=>updatePrefs('theme',id)}><i style={{background:color}}/><span>{label}</span></button>)}</div></section><section className="settings-section"><div><h3>기본 글꼴</h3><p>편집기에 사용할 글꼴을 설정해요.</p></div><select className="settings-select" value={data.prefs.font} onChange={e=>updatePrefs('font',e.target.value)}><option>Pretendard</option><option>Georgia</option><option>바탕</option><option>맑은 고딕</option><option>serif</option></select></section><section className="settings-section"><div><h3>닉네임</h3><p>서재에 표시될 이름이에요.</p></div><div className="nickname-controls"><input value={data.prefs.nickname} onChange={e=>updatePrefs('nickname',e.target.value)} maxLength={24}/><button className="button button-outline" onClick={()=>updatePrefs('nickname',randomNames[Math.floor(Math.random()*randomNames.length)])}><Sparkles size={15}/>랜덤</button></div></section><section className="danger-zone"><div><h3>계정 탈퇴</h3><p>탈퇴하면 계정과 업로드한 글이 모두 삭제됩니다.</p></div><button className="button button-danger" onClick={()=>setModal('delete-account')}><Trash2 size={15}/>계정 탈퇴</button></section></div><div className="modal-footer"><button className="button button-dark" onClick={()=>setSettingsOpen(false)}>완료</button></div></Modal>}
+    {settingsOpen && <Modal title="환경 설정" close={()=>setSettingsOpen(false)} wide><div className="settings-body"><section className="settings-section"><div><h3>테마 색상</h3><p>서재의 분위기를 선택해요.</p></div><div className="theme-options">{[['sky','하늘','#dceefa'],['white','하양','#fff'],['black','검정','#292929'],['gray','회색','#d6d6d6'],['sand','베이지','#eee6d9']].map(([id,label,color])=><button className={`theme-option ${data.prefs.theme===id?'chosen':''}`} key={id} onClick={()=>updatePrefs('theme',id)}><i style={{background:color}}/><span>{label}</span></button>)}</div></section><section className="settings-section"><div><h3>기본 글꼴</h3><p>편집기에 사용할 글꼴을 설정해요.</p></div><select className="settings-select" value={data.prefs.font} onChange={e=>updatePrefs('font',e.target.value)}>{fontOptions(pdfFontCatalog).map(option => <option key={option.family} value={option.family} style={{fontFamily:cssFontStackFor(option.family)}}>{option.label}</option>)}</select></section><section className="settings-section"><div><h3>닉네임</h3><p>서재에 표시될 이름이에요.</p></div><div className="nickname-controls"><input value={data.prefs.nickname} onChange={e=>updatePrefs('nickname',e.target.value)} maxLength={24}/><button className="button button-outline" onClick={()=>updatePrefs('nickname',randomNames[Math.floor(Math.random()*randomNames.length)])}><Sparkles size={15}/>랜덤</button></div></section><section className="danger-zone"><div><h3>계정 탈퇴</h3><p>탈퇴하면 계정과 업로드한 글이 모두 삭제됩니다.</p></div><button className="button button-danger" onClick={()=>setModal('delete-account')}><Trash2 size={15}/>계정 탈퇴</button></section></div><div className="modal-footer"><button className="button button-dark" onClick={()=>setSettingsOpen(false)}>완료</button></div></Modal>}
 
     {modal==='layout' && <Modal title="문서 레이아웃" close={()=>{setModal('');restoreEditorSelectionFocus()}}><div className="layout-form"><label>용지 크기<select value={draft.page} onChange={e=>changeDraft('page',e.target.value)}><option>A4</option><option>A5</option><option>Letter</option></select></label><PagePreview draft={draft}/><div className="page-view-control"><span>페이지 보기</span><div><button type="button" className={draft.viewMode==='single'?'selected':''} onClick={()=>changeDraft('viewMode','single')}>단면 보기</button>{draft.page !== 'Letter' && <button type="button" className={draft.viewMode==='double'?'selected':''} onClick={()=>changeDraft('viewMode','double')}>양면 보기</button>}</div></div><fieldset className="margin-settings"><legend>여백</legend><div className="margin-grid">{[['marginTop','위쪽'],['marginRight','오른쪽'],['marginBottom','아래쪽'],['marginLeft','왼쪽']].map(([key,label])=><label className="number-setting" key={key}>{label}<span className="number-input-wrap"><input type="number" min="0" max="100" step="1" value={draft[key]} onChange={e=>changeDraft(key,Number(e.target.value))}/><small>mm</small></span></label>)}</div></fieldset><label className="layout-checkbox"><span>문단 첫 줄 들여쓰기</span><input type="checkbox" checked={draft.firstLineIndent !== false} onChange={e=>changeDraft('firstLineIndent',e.target.checked)}/></label><label className="number-setting">자간<span className="number-input-wrap"><input type="number" min="-1" max="10" step="0.1" value={draft.spacing} onChange={e=>changeDraft('spacing',Number(e.target.value))}/><small>px</small></span></label><label className="number-setting">줄 간격<span className="number-input-wrap"><input type="number" min="0.1" max="3" step="0.1" value={draft.line} onChange={e=>changeDraft('line',Number(e.target.value))}/><small>배</small></span></label><p className="form-note">글꼴은 이 기기에서 사용할 수 있는 글꼴을 기준으로 표시됩니다.</p></div><div className="modal-footer modal-footer-between"><button className="button button-outline" onClick={resetLayout}>기본값으로 초기화</button><button className="button button-dark" onClick={()=>{setModal('');restoreEditorSelectionFocus()}}>적용</button></div></Modal>}
 
-    {modal==='upload' && <Modal title="글 업로드" close={()=>{setModal('');setPasswordDraft('')}}><div className="upload-form"><label>글 제목<input value={draft.title} onChange={e=>changeDraft('title',e.target.value)} placeholder="제목을 입력해 주세요"/></label><label>공개 설정<select value={draft.visibility || '비공개'} onChange={e=>{changeDraft('visibility',e.target.value);if(e.target.value!=='비밀번호 보호')setPasswordDraft('')}}><option>비공개</option><option>링크 공개</option><option>비밀번호 보호</option></select></label>{draft.visibility==='비밀번호 보호'&&<label>열람 비밀번호<input type="password" autoComplete="new-password" value={passwordDraft} onChange={e=>setPasswordDraft(e.target.value)} placeholder="비밀번호를 입력해 주세요"/></label>}<div className="share-link-box"><Link2 size={16}/><span>{currentDoc?.share?.url || (currentDoc?.backendId ? '저장 후 공유 링크가 표시됩니다.' : '글을 저장한 뒤 링크를 만들 수 있어요.')}</span><button onClick={shareDoc}>복사</button></div><p className="form-note">링크 권한과 비밀번호는 백엔드에서 확인합니다.</p></div><div className="modal-footer"><button className="button button-dark" onClick={saveUpload}>저장하기</button></div></Modal>}
+    {modal==='upload' && <Modal title="글 업로드" close={()=>{setModal('');setPasswordDraft('')}}>
+      <div className="upload-form">
+        <label>글 제목
+          <input value={draft.title} onChange={e=>changeDraft('title',e.target.value)} placeholder="제목을 입력해 주세요"/>
+        </label>
+        <label>공개 설정
+          <select value={draft.visibility || '비공개'} disabled={shareState.loading} onChange={e=>changeVisibility(e.target.value)}>
+            <option>비공개</option>
+            <option>링크 공개</option>
+            <option>비밀번호 보호</option>
+          </select>
+        </label>
+        {draft.visibility==='비밀번호 보호' && <label>열람 비밀번호
+          <input type="password" autoComplete="new-password" value={passwordDraft} onChange={e=>setPasswordDraft(e.target.value)} placeholder="비밀번호를 입력해 주세요"/>
+        </label>}
+        <div className="share-link-box">
+          <Link2 size={16}/>
+          <span>{shareState.loading
+            ? '링크를 만드는 중…'
+            : shareState.share?.url
+              || (draft.visibility === '비밀번호 보호'
+                ? '비밀번호를 입력하고 저장하면 링크가 만들어져요.'
+                : '비공개 글에는 공유 링크가 없어요.')}</span>
+          {shareState.share?.url && <button onClick={copyShareLink}>복사</button>}
+        </div>
+        <p className="form-note">링크 권한과 비밀번호는 백엔드에서 확인합니다.</p>
+      </div>
+      <div className="modal-footer">
+        <button className="button button-dark" disabled={shareState.loading} onClick={saveUpload}>저장하기</button>
+      </div>
+    </Modal>}
 
-    {modal==='export' && <Modal title="문서 내보내기" close={()=>setModal('')} wide><div className="export-content"><div className="preview-area"><div className="preview-paper"><span className="preview-top">WBW · {draft.page}</span>{draft.title && <h3>{draft.title}</h3>}<div className="preview-text">{countChars(draft.body).slice(0,280) || '작성한 내용이 여기에 미리 표시됩니다.'}</div><span className="preview-page">1</span></div><span className="preview-caption">1쪽 미리보기</span></div><div className="export-options"><span className="eyebrow">FILE FORMAT</span><button onClick={()=>exportPdf('browser')}><span className="format-icon"><Printer size={18}/></span><span><b>PDF 문서</b><small>인쇄 창에서 "PDF로 저장" (한글·쪽 나누기 정확)</small></span><ChevronRight size={17}/></button>{authUser && <button onClick={()=>exportPdf('server')}><span className="format-icon"><Download size={18}/></span><span><b>서버 PDF (임시)</b><small>서버 글꼴 문제가 해결되기 전에는 한글이 깨질 수 있어요</small></span><ChevronRight size={17}/></button>}</div></div></Modal>}
+    {modal==='export' && <Modal title="문서 내보내기" close={()=>setModal('')} wide><div className="export-content"><div className="preview-area"><div className="preview-paper"><span className="preview-top">WBW · {draft.page}</span>{draft.title && <h3>{draft.title}</h3>}<div className="preview-text">{countChars(draft.body).slice(0,280) || '작성한 내용이 여기에 미리 표시됩니다.'}</div><span className="preview-page">1</span></div><span className="preview-caption">1쪽 미리보기</span></div><div className="export-options"><span className="eyebrow">FILE FORMAT</span><button onClick={()=>exportPdf('browser')}><span className="format-icon"><Printer size={18}/></span><span><b>PDF 문서</b><small>인쇄 창에서 "PDF로 저장"</small></span><ChevronRight size={17}/></button>{authUser && <button onClick={()=>exportPdf('server')}><span className="format-icon"><Download size={18}/></span><span><b>서버 PDF</b><small>사이트에서 다운로드 받을 수 있어요</small></span><ChevronRight size={17}/></button>}</div></div></Modal>}
 
     {modal==='delete-account' && <Modal title="계정 탈퇴" close={()=>{setModal('');setDeleteConfirmName('')}}><div className="delete-warning"><div className="warning-icon"><Trash2 size={20}/></div><h3>정말 탈퇴하시겠어요?</h3><p>탈퇴하면 계정과 업로드한 글이 모두 삭제되며 되돌릴 수 없습니다.</p><label>확인을 위해 닉네임을 입력해 주세요<input value={deleteConfirmName} placeholder={data.prefs.nickname} onChange={e=>setDeleteConfirmName(e.target.value)}/></label></div><div className="modal-footer"><button className="button button-outline" onClick={()=>{setModal('');setDeleteConfirmName('')}}>취소</button><button className="button button-danger" disabled={deleteConfirmName!==data.prefs.nickname} onClick={()=>setNotice('계정 삭제는 실제 인증·서버 연동 후 활성화됩니다.')}>영구 삭제</button></div></Modal>}
 
     {dialog && <Modal title={dialog.title} close={()=>closeDialog(false)}><div className="confirm-dialog-copy"><p>{dialog.message}</p>{dialog.type==='prompt'&&<input className="dialog-input" autoFocus value={dialogInput} onChange={event=>setDialogInput(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();closeDialog(true);}}} placeholder="폴더 이름"/>}</div><div className="modal-footer"><button className="button button-outline" onClick={()=>closeDialog(false)}>취소</button><button className={`button ${dialog.danger?'button-danger':'button-dark'}`} onClick={()=>closeDialog(true)}>{dialog.confirmLabel || '확인'}</button></div></Modal>}
 
-    {notice && <div className="notice-veil" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)setNotice('')}}><section className="notice-dialog" role="alertdialog" aria-modal="true" aria-live="assertive"><div className="notice-icon"><Check size={18}/></div><p>{notice}</p><button className="button button-dark" onClick={()=>setNotice('')}>확인</button></section></div>}
-    {toastNotice && <div className="toast"><Check size={16}/>{toastNotice}</div>}
+    {notice && <div className="toast" role="status" aria-live="polite"><Check size={16}/>{notice}</div>}
+    {!notice && toastNotice && <div className="toast" role="status" aria-live="polite"><Check size={16}/>{toastNotice}</div>}
     <style>{`@media print{@page{size:${draft.page};margin:${draft.marginTop}mm ${draft.marginRight}mm ${draft.marginBottom}mm ${draft.marginLeft}mm}}`}</style>
-    <div className={`print-only ${draft.firstLineIndent===false?'':'first-line-indent'}`} style={{ ...paperStyle(draft), '--export-background': exportPalette.background, '--export-foreground': exportTextColor }}>{draft.title && <h1>{draft.title}</h1>}<div dangerouslySetInnerHTML={{__html:draft.body}} /></div>
+    <div className={`print-only ${draft.firstLineIndent===false?'':'first-line-indent'}`} style={{ ...paperStyle(draft, null, cssFontStackFor(draft.font)), '--export-background': exportPalette.background, '--export-foreground': exportTextColor }}>{draft.title && <h1>{draft.title}</h1>}<div dangerouslySetInnerHTML={{__html:draft.body}} /></div>
   </main>;
 }
 

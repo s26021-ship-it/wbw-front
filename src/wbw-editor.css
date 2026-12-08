@@ -88,8 +88,8 @@
   position: relative;
   z-index: 1;
   box-sizing: border-box;
-  width: auto;
-  max-width: none;
+  width: min(var(--paper-content-width, 162mm), 100%);
+  max-width: 100%;
   height: auto;
   min-height: calc(var(--sheet-h) - var(--paper-margin-top, 24mm) - var(--paper-margin-bottom, 24mm));
   zoom: 1;
@@ -97,10 +97,21 @@
   column-gap: normal;
   background: transparent;
   outline: 0;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  text-justify: inter-word;
+  overflow-wrap: break-word;
+  font-synthesis: style;
+  /* [글꼴 수정] 모든 용지(Letter 포함)에서 문서 글꼴을 본문에 직접 적용 */
+  font-family: var(--paper-font);
   font-size: var(--paper-size);
   letter-spacing: var(--paper-spacing);
   line-height: var(--paper-line);
+}
+
+/* The spread editor is zoomed to fit two pages, so retain its two-page flow width. */
+.app-shell .editor-page .paper.paper-spread .prose-editor {
+  width: 200%;
+  max-width: none;
 }
 
 /* The hint is rendered beside the editor, never as generated editable text. */
@@ -123,7 +134,7 @@
   white-space: nowrap;
 }
 .app-shell .editor-page .paper .editor-placeholder-indented {
-  /* Match the text-indent on the first editable paragraph. */
+  /* Match the empty paragraph caret, which follows the first-line indent. */
   left: calc(var(--paper-margin-left, 24mm) + var(--paper-size, 16px));
 }
 .app-shell .editor-page .paper .editor-placeholder[hidden] {
@@ -168,6 +179,11 @@
   min-height: max(75vh, var(--sheet-h));
   background-color: var(--surface) !important;
   background-image: none !important;
+  /* [글꼴 수정] Letter에서도 문서 글꼴/크기/자간/줄 간격을 사용 */
+  font-family: var(--paper-font);
+  font-size: var(--paper-size);
+  letter-spacing: var(--paper-spacing);
+  line-height: var(--paper-line);
 }
 
 @media (max-width: 650px) {
@@ -266,6 +282,10 @@
   box-sizing: border-box;
   background: var(--bg);
 }
+.app-shell .editor-page {
+  /* Keep sticky header rows attached to the viewport while clipping overflow. */
+  overflow: clip;
+}
 .app-shell .editor-page > .toolbar {
   position: sticky;
   top: calc(var(--wbw-topbar-height) + var(--wbw-editor-top-height));
@@ -282,24 +302,23 @@
   }
 }
 
-/* Keep editor and browser-PDF typography tied to the same live layout values. */
+/* 작성 화면과 브라우저 인쇄가 같은 문서 타이포그래피 변수를 사용한다. */
 .app-shell .editor-page .paper .prose-editor,
-.app-shell .editor-page .paper .prose-editor * {
-  letter-spacing: var(--paper-spacing) !important;
-}
-.app-shell .editor-page .paper .prose-editor > :is(p, h1, h2, h3, blockquote, pre, ul, ol) {
-  line-height: var(--paper-line) !important;
-  margin-block-start: 0;
-  margin-block-end: var(--paper-paragraph-spacing, 0.8em);
-}
 .app-shell .print-only {
+  font-family: var(--paper-font);
   font-size: var(--paper-size);
   letter-spacing: var(--paper-spacing);
   line-height: var(--paper-line);
+  word-break: keep-all;
+  overflow-wrap: break-word;
+  text-rendering: optimizeLegibility;
+  font-synthesis: none;
 }
+.app-shell .editor-page .paper .prose-editor *,
 .app-shell .print-only * {
   letter-spacing: var(--paper-spacing) !important;
 }
+.app-shell .editor-page .paper .prose-editor > :is(p, h1, h2, h3, blockquote, pre, ul, ol),
 .app-shell .print-only > div > :is(p, h1, h2, h3, blockquote, pre, ul, ol) {
   line-height: var(--paper-line) !important;
   margin-block-start: 0;
@@ -309,4 +328,22 @@
   margin: 0 0 36px;
   font: 600 27px var(--paper-font);
   letter-spacing: -0.04em !important;
+}
+.prose-editor p,
+.print-only p {
+  text-align: justify;
+  text-justify: inter-word !important;
+  letter-spacing: 0;
+}
+
+.reader-body p {
+  text-justify: inter-word; /* 지원 브라우저에서는 글자 사이로도 공간을 나눔 */
+}
+
+@media print {
+  .app-shell .print-only {
+    width: var(--paper-content-width, 162mm);
+    max-width: var(--paper-content-width, 162mm);
+    box-sizing: border-box;
+  }
 }
