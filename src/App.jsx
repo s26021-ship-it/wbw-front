@@ -6,7 +6,7 @@ import {
   Bold, BookOpen, Check, ChevronDown, ChevronRight, ChevronsUpDown,
   CircleHelp, Clock3, Download, FilePlus2, FileText, Folder,
   FolderPlus, Italic, Link2, LogOut, Menu, Minus, MoreHorizontal, PanelLeftClose,
-  Plus, Printer, Search, Settings, Share2, SlidersHorizontal, Sparkles,
+  Plus, Printer, Search, Settings, Share2, SlidersHorizontal, Sparkles, Strikethrough,
   Trash2, Underline, X
 } from 'lucide-react';
 import { getCurrentUser, startGoogleLogin, signOut, getFolders, createFolder as apiCreateFolder, updateFolder as apiUpdateFolder, removeFolder as apiRemoveFolder, getDocuments, getDocument, createDocument, updateDocument, moveDocument, deleteDocument, getShares, createShare, updateShare, getSettings, getFonts, getPdfFontStack, updateSettings as apiUpdateSettings, getPublicShare, verifyPublicShare, downloadDocumentPdf } from './backend.js';
@@ -1363,6 +1363,13 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
       else insertPageBreak();
       return;
     }
+    if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+        && editor && event.target instanceof Node && editor.contains(event.target)) {
+      event.preventDefault();
+      event.stopPropagation();
+      exec('insertText', '\t');
+      return;
+    }
     /* [들여쓰기] 글 맨 앞에서 백스페이스를 누르면 브라우저가 첫 문단(<p>)을 벗겨내 들여쓰기가 사라진다. 지울 글자가 없으니 막는다. */
     if (event.key === 'Backspace' && !event.ctrlKey && !event.metaKey && !event.altKey
         && editor && event.target instanceof Node && editor.contains(event.target)
@@ -1383,6 +1390,12 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     if (!(event.ctrlKey || event.metaKey)) return;
     if (event.target instanceof Element && event.target.closest('input, select, textarea')) return;
     const key = event.key.toLowerCase();
+    if (key === 'x' && event.shiftKey && editor && event.target instanceof Node && editor.contains(event.target)) {
+      event.preventDefault();
+      event.stopPropagation();
+      exec('strikeThrough');
+      return;
+    }
     if (key === 'u' && editor && event.target instanceof Node && editor.contains(event.target)) {
       event.preventDefault();
       event.stopPropagation();
@@ -1614,6 +1627,13 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
           if (window.getComputedStyle(current).textDecorationLine?.includes('underline')) return true;
         }
         return style.textDecorationLine?.includes('underline') || false;
+      }),
+      strike: samples.every(({ element, style }) => {
+        // Check ancestors because text-decoration is not inherited by descendants.
+        for (let current = element; current && current !== editor; current = current.parentElement) {
+          if (window.getComputedStyle(current).textDecorationLine?.includes('line-through')) return true;
+        }
+        return style.textDecorationLine?.includes('line-through') || false;
       })
     };
   }
@@ -2128,7 +2148,7 @@ const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(appPath);
           {fontOptions(pdfFontCatalog).map(option => <option key={option.family} value={option.family} style={{ fontFamily: cssFontStackFor(option.family) }}>{option.label}</option>)}
         </select>
 
-        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input ref={sizeInputRef} type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={handleSizeInputChange} onBlur={()=>{commitSizeInput();restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
+        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input ref={sizeInputRef} type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={handleSizeInputChange} onBlur={()=>{commitSizeInput();restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄 (Ctrl+U)" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton><IconButton title="취소선 (Ctrl+Shift+X)" active={inlineFormat.strike} onClick={()=>exec('strikeThrough')}><Strikethrough size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
 
         <IconButton title="왼쪽 정렬" active={inlineFormat.align==='left'} onClick={()=>applyAlign('justifyLeft')}><AlignLeft size={17}/></IconButton>
         <IconButton title="가운데 정렬" active={inlineFormat.align==='center'} onClick={()=>applyAlign('justifyCenter')}><AlignCenter size={17}/></IconButton>
