@@ -1,5 +1,6 @@
-const API_BASE = import.meta.env.VITE_API_URL;
-let csrfPromise;
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+const TOKEN_KEY = 'wbw-access-token';
+let loginCallbackPromise = null;
 
 const FONT_ALIASES = {
   '바탕': 'Batang',
@@ -14,62 +15,100 @@ const FONT_ALIASES = {
   serif: 'Noto Serif KR',
 };
 
+function getAccessToken() {
+  try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
+}
+
+function setAccessToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    throw new Error('로그인 정보를 이 브라우저에 저장할 수 없어요.');
+  }
+}
+
+function isPublicShareRequest(path) {
+  return path.startsWith('/api/public/shares/');
+}
+
+function isSharePage() {
+  return /\/(?:s|share)\/[^/]+\/?$/.test(window.location.pathname);
+}
+
+function redirectToLogin() {
+  if (isSharePage()) return;
+  window.location.assign(import.meta.env.BASE_URL || '/');
+}
+
 async function readError(response) {
   let payload;
-
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
-  }
-
-  const error = new Error(
-    payload?.message || `요청에 실패했어요. (${response.status})`
-  );
+  try { payload = await response.json(); } catch { payload = null; }
+  const error = new Error(payload?.message || '요청에 실패했어요. (' + response.status + ')');
   error.status = response.status;
   error.code = payload?.code;
   return error;
 }
 
-async function getCsrf() {
-  csrfPromise ||= fetch(`${API_BASE}/api/csrf`, {
-    credentials: 'include',
-  })
-    .then(async response => {
-      if (!response.ok) throw await readError(response);
-      return response.json();
-    })
-    .catch(error => {
-      csrfPromise = null;
-      throw error;
-    });
+export function completeLoginFromHash() {
+  if (loginCallbackPromise) return loginCallbackPromise;
+  loginCallbackPromise = (async () => {
+    const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const code = params.get('login_code');
+    const reason = params.get('login_error');
+    if (!code && !reason) return { handled: false };
 
-  return csrfPromise;
+    window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    if (reason) {
+      setAccessToken(null);
+      return { handled: true, error: reason };
+    }
+
+    try {
+      const response = await fetch(API_BASE + '/api/auth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      if (!response.ok) throw await readError(response);
+      const payload = await response.json();
+      const token = typeof payload === 'string'
+        ? payload
+        : payload?.accessToken || payload?.access_token || payload?.token;
+      if (!token) throw new Error('서버가 로그인 토큰을 보내지 않았어요.');
+      setAccessToken(token);
+      return { handled: true };
+    } catch (error) {
+      setAccessToken(null);
+      throw error;
+    }
+  })();
+  return loginCallbackPromise;
 }
 
 async function api(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = new Headers(options.headers || {});
-
   if (options.body && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
+  const token = getAccessToken();
+  if (token && !isPublicShareRequest(path)) headers.set('Authorization', 'Bearer ' + token);
 
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    const csrf = await getCsrf();
-    headers.set(csrf.headerName || 'X-XSRF-TOKEN', csrf.token);
-  }
-
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(API_BASE + path, {
     ...options,
     method,
     headers,
-    credentials: 'include',
   });
-
-  if (!response.ok) throw await readError(response);
+  if (!response.ok) {
+    const error = await readError(response);
+    if (response.status === 401 && !isPublicShareRequest(path)) {
+      setAccessToken(null);
+      redirectToLogin();
+    }
+    throw error;
+  }
   if (response.status === 204) return null;
-
   return (response.headers.get('content-type') || '').includes('application/json')
     ? response.json()
     : response;
@@ -80,22 +119,21 @@ export function request(path, options) {
 }
 
 export async function getCurrentUser() {
-  try {
-    return await api('/api/me');
-  } catch (error) {
+  if (!getAccessToken()) return null;
+  try { return await api('/api/me'); }
+  catch (error) {
     if (error.status === 401) return null;
     throw error;
   }
 }
 
 export function startGoogleLogin() {
-  window.location.href = `${API_BASE}/oauth2/authorization/google`;
+  window.location.href = API_BASE + '/oauth2/authorization/google';
 }
 
-export async function signOut() {
-  await api('/api/logout', { method: 'POST' });
+export function signOut() {
+  setAccessToken(null);
 }
-
 export async function getFolders() {
   return api('/api/folders');
 }
@@ -239,20 +277,9 @@ export async function verifyPublicShare(token, password) {
 }
 
 export async function downloadDocumentPdf(id, options) {
-  const csrf = await getCsrf();
-  const response = await fetch(
-    `${API_BASE}/api/documents/${encodeURIComponent(id)}/pdf`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        [csrf.headerName || 'X-XSRF-TOKEN']: csrf.token,
-      },
-      body: JSON.stringify(options),
-    }
+  const response = await api(
+    '/api/documents/' + encodeURIComponent(id) + '/pdf',
+    { method: 'POST', body: JSON.stringify(options) }
   );
-
-  if (!response.ok) throw await readError(response);
   return response.blob();
 }
