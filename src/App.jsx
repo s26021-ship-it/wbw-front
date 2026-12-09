@@ -366,7 +366,7 @@ function cleanEditorHtml(editor) {
   });
   return clone.innerHTML;
 }
-function splitBlockAtPageBoundary(block, boundaryY) {
+function splitBlockAtPageBoundary(block, boundaryY, usable) {
   if (!['P', 'DIV'].includes(block.tagName) || block.querySelector('p, h1, h2, h3, blockquote, pre, ul, ol')) return false;
   const editor = block.parentElement;
   if (!editor) return false;
@@ -428,6 +428,23 @@ function splitBlockAtPageBoundary(block, boundaryY) {
   }
   if (!splitNode) return lastTextTop != null && lastTextTop < boundaryY - 0.5 ? 'fits' : false;
 
+  // Keep short paragraphs together instead of leaving an orphan line on either page.
+  if (block.offsetHeight <= usable + 0.5) {
+    const lineTops = new Set();
+    const lineWalker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let lineNode;
+    while ((lineNode = lineWalker.nextNode())) {
+      const lineRange = document.createRange();
+      lineRange.selectNodeContents(lineNode);
+      for (const rect of lineRange.getClientRects()) {
+        if (rect.height > 0) lineTops.add(Math.round(rect.top));
+      }
+    }
+    const tops = [...lineTops];
+    const linesBefore = tops.filter(top => top < boundaryY - 0.5).length;
+    const linesAfter = tops.filter(top => top >= boundaryY - 0.5).length;
+    if (linesBefore < 2 || linesAfter < 2) return false;
+  }
   const tailRange = document.createRange();
   tailRange.selectNodeContents(block);
   tailRange.setStart(splitNode, splitOffset);
@@ -507,7 +524,7 @@ function paginateEditor(editor, geometry, margins) {
         const blockRect = block.getBoundingClientRect();
         const scale = block.offsetHeight > 0 ? blockRect.height / block.offsetHeight : 1;
         const boundaryY = blockRect.top + (contentEnd(page) - top) * scale;
-        const split = splitBlockAtPageBoundary(block, boundaryY);
+        const split = splitBlockAtPageBoundary(block, boundaryY, usable);
         if (split === true) continue;
         if (split !== 'fits' && height <= usable + 0.5) {
           page += 1;
@@ -1494,7 +1511,7 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     restoreEditorSnapshot(snapshot);
     return true;
   }
-  /* Shift+Enter: 현재 위치에서 문단을 나누고, 그 사이에 쪽 나누기 표시를 넣어 뒤쪽 내용을 다음 쪽으로 넘긴다. */
+  /* Shift+Enter splits at the caret and places a page marker between the two blocks. */
   function insertPageBreak() {
     const editor = editorRef.current;
     if (!editor) return;
@@ -1502,21 +1519,82 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     const history = editorHistoryRef.current;
     history.transaction = true;
     editor.focus({ preventScroll: true });
-    document.execCommand('insertParagraph');
-    const selection = window.getSelection();
-    let block = selection?.anchorNode || null;
+
+    let range = editorSelectionRef.current?.cloneRange() || null;
+    const liveSelection = window.getSelection();
+    if (liveSelection?.rangeCount && editor.contains(liveSelection.anchorNode)) {
+      range = liveSelection.getRangeAt(0).cloneRange();
+    }
+    if (!range || !editor.contains(range.commonAncestorContainer)) {
+      range = document.createRange();
+      const lastBlock = editor.lastElementChild;
+      range.selectNodeContents(lastBlock || editor);
+      range.collapse(false);
+    }
+    if (!range.collapsed) {
+      range.deleteContents();
+      range.collapse(true);
+    }
+
+    let block = range.startContainer;
     while (block && block.parentNode !== editor) block = block.parentNode;
-    if (draft.page !== 'Letter' && block && block !== editor) {
+    if (!block || block === editor || block.nodeType !== Node.ELEMENT_NODE) {
+      const paragraph = document.createElement('p');
+      editor.appendChild(paragraph);
+      block = paragraph;
+      range.selectNodeContents(block);
+      range.collapse(false);
+    }
+
+    if (draft.page === 'Letter') {
+      liveSelection?.removeAllRanges();
+      liveSelection?.addRange(range);
+      document.execCommand('insertLineBreak');
+    } else {
+      const tailRange = document.createRange();
+      tailRange.selectNodeContents(block);
+      tailRange.setStart(range.startContainer, range.startOffset);
+      const tail = tailRange.extractContents();
+      const continuation = block.cloneNode(false);
+      continuation.removeAttribute('id');
+      continuation.removeAttribute('data-wbw-page');
+      continuation.removeAttribute('data-wbw-page-shift');
+      continuation.removeAttribute('data-wbw-page-fragment');
+      continuation.removeAttribute('data-wbw-page-continuation');
+      continuation.style.removeProperty('transform');
+      continuation.appendChild(tail);
+      if (!continuation.hasChildNodes()) continuation.appendChild(document.createElement('br'));
+
       const marker = document.createElement('div');
       marker.className = 'wbw-page-break';
       marker.setAttribute('contenteditable', 'false');
       marker.setAttribute('aria-hidden', 'true');
-      editor.insertBefore(marker, block);
+      const blockHasContent = Boolean(block.textContent || block.querySelector('img, table, video, audio'));
+      if (!blockHasContent) {
+        block.parentNode.insertBefore(marker, block);
+        block.parentNode.insertBefore(continuation, block);
+        block.remove();
+      } else {
+        block.parentNode.insertBefore(marker, block.nextSibling);
+        block.parentNode.insertBefore(continuation, marker.nextSibling);
+      }
+
+      const caret = document.createRange();
+      const walker = document.createTreeWalker(continuation, NodeFilter.SHOW_TEXT);
+      const firstText = walker.nextNode();
+      if (firstText) caret.setStart(firstText, 0);
+      else caret.setStart(continuation, 0);
+      caret.collapse(true);
+      liveSelection?.removeAllRanges();
+      liveSelection?.addRange(caret);
+      editorSelectionRef.current = caret.cloneRange();
     }
+
     history.transaction = false;
     rememberEditorSelection(true);
     recordEditorChange(before);
     onBodyInput();
+    requestAnimationFrame(() => layoutPagesRef.current?.());
   }
   function handleEditorKeyDown(event) {
     const editor = editorRef.current;
@@ -2317,7 +2395,7 @@ const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(appPath);
           {fontOptions(pdfFontCatalog).map(option => <option key={option.family} value={option.family} style={{ fontFamily: cssFontStackFor(option.family) }}>{option.label}</option>)}
         </select>
 
-        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input ref={sizeInputRef} type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={handleSizeInputChange} onBlur={()=>{commitSizeInput();restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄 (Ctrl+U)" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton><IconButton title="취소선 (Ctrl+Shift+X)" active={inlineFormat.strike} onClick={()=>exec('strikeThrough')}><Strikethrough size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
+        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input ref={sizeInputRef} type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={handleSizeInputChange} onBlur={()=>{commitSizeInput();restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onMouseDown={event=>event.preventDefault()} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄 (Ctrl+U)" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton><IconButton title="취소선 (Ctrl+Shift+X)" active={inlineFormat.strike} onClick={()=>exec('strikeThrough')}><Strikethrough size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
 
         <IconButton title="왼쪽 정렬" active={inlineFormat.align==='left'} onClick={()=>applyAlign('justifyLeft')}><AlignLeft size={17}/></IconButton>
         <IconButton title="가운데 정렬" active={inlineFormat.align==='center'} onClick={()=>applyAlign('justifyCenter')}><AlignCenter size={17}/></IconButton>
@@ -2412,6 +2490,6 @@ function FolderTree({ folder, all, active, setActive, docs, rename, deleteMode, 
       </button>
       {deleteMode ? <button type="button" className="folder-delete" aria-label={`${folder.name} 폴더 삭제`} title="폴더와 하위 폴더 삭제" onClick={event=>{event.stopPropagation();removeFolder(folder);}}><Minus size={17}/></button> : <small className="folder-count">{count}</small>}
     </div>
-    {expanded && nested.map(child=><div className="nested-folder" key={child.id}><FolderTree folder={child} all={all} active={active} setActive={setActive} docs={docs} rename={renameFolder} deleteMode={deleteMode} removeFolder={removeFolder} moveFolder={moveFolder}/></div>)}
+    {expanded && nested.map(child=><div className="nested-folder" key={child.id}><FolderTree folder={child} all={all} active={active} setActive={setActive} docs={docs} rename={rename} deleteMode={deleteMode} removeFolder={removeFolder} moveFolder={moveFolder}/></div>)}
   </div>;
 }
