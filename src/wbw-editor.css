@@ -444,3 +444,21 @@
   tab-size: 4;
   -moz-tab-size: 4;
 }
+/* 글꼴 이름 길이가 달라도 툴바 선택 상자의 폭과 주변 버튼 위치를 고정한다. */
+.app-shell .editor-page .toolbar .font-select {
+  box-sizing: border-box;
+  flex: 0 0 100px;
+  width: 100px;
+  min-width: 100px;
+  max-width: 100px;
+}
+.app-shell .editor-page .toolbar .font-select select {
+  box-sizing: border-box;
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
