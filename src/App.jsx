@@ -147,6 +147,8 @@ function htmlToTipTap(html, attrs = {}) {
       const attrs = {};
       if (type === 'heading') attrs.level = Number(tag[1]);
       if (node.style?.textAlign) attrs.textAlign = node.style.textAlign;
+      if (node.hasAttribute('data-wbw-page-fragment') || node.style?.getPropertyValue('--wbw-page-fragment') === '1') attrs.pageFragment = true;
+      if (node.hasAttribute('data-wbw-page-continuation') || node.style?.getPropertyValue('--wbw-page-continuation') === '1') attrs.pageContinuation = true;
       const textIndent = node.style?.textIndent ? Number.parseFloat(node.style.textIndent) : Number(defaultIndent);
       attrs.textIndent = Number.isFinite(textIndent) ? textIndent : (defaultIndent ? 1 : 0);
       if (metaStyle.lineHeight != null) attrs.lineHeight = Number(metaStyle.lineHeight);
@@ -194,7 +196,7 @@ function tipTapToHtml(doc, defaultFont = doc?.attrs?.wbw?.style?.fontFamily) {
     if (node.type === 'text' || node.type === 'hardBreak') return renderInline(node);
     if (node.type === 'doc') return children;
     if (node.type === 'paragraph' && node.attrs?.pageBreak) return '<div class="wbw-page-break" contenteditable="false" aria-hidden="true"></div>';
-    if (node.type === 'paragraph' || node.type === 'heading') { const tag = node.type === 'heading' ? `h${node.attrs?.level || 1}` : 'p'; const style = [`text-align:${node.attrs?.textAlign || ''}`, `line-height:${node.attrs?.lineHeight || ''}`, `margin-bottom:${node.attrs?.paragraphSpacing ? `${node.attrs.paragraphSpacing}em` : ''}`].filter(x => !x.endsWith(':')).join(';'); return `<${tag}${style ? ` style="${style}"` : ''}>${children || '<br>'}</${tag}>`; }
+    if (node.type === 'paragraph' || node.type === 'heading') { const tag = node.type === 'heading' ? `h${node.attrs?.level || 1}` : 'p'; const style = [`text-align:${node.attrs?.textAlign || ''}`, `line-height:${node.attrs?.lineHeight || ''}`, `margin-bottom:${node.attrs?.paragraphSpacing ? `${node.attrs.paragraphSpacing}em` : ''}`, node.attrs?.pageFragment ? '--wbw-page-fragment:1' : '', node.attrs?.pageContinuation ? '--wbw-page-continuation:1' : ''].filter(x => !x.endsWith(':')).join(';'); return `<${tag}${style ? ` style="${style}"` : ''}>${children || '<br>'}</${tag}>`; }
     if (node.type === 'bulletList') return `<ul>${children}</ul>`;
     if (node.type === 'orderedList') return `<ol>${children}</ol>`;
     if (node.type === 'listItem') return `<li>${children}</li>`;
@@ -364,6 +366,101 @@ function cleanEditorHtml(editor) {
   });
   return clone.innerHTML;
 }
+function splitBlockAtPageBoundary(block, boundaryY) {
+  if (!['P', 'DIV'].includes(block.tagName) || block.querySelector('p, h1, h2, h3, blockquote, pre, ul, ol')) return false;
+  const editor = block.parentElement;
+  if (!editor) return false;
+  const selection = window.getSelection();
+  const activeRange = selection?.rangeCount && editor.contains(selection.anchorNode) && selection.isCollapsed
+    ? selection.getRangeAt(0)
+    : null;
+  let caretOffset = null;
+  if (activeRange) {
+    const prefix = document.createRange();
+    prefix.selectNodeContents(editor);
+    prefix.setEnd(activeRange.startContainer, activeRange.startOffset);
+    caretOffset = prefix.toString().length;
+  }
+
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  let splitNode = null;
+  let splitOffset = 0;
+  let lastTextTop = null;
+  let firstTextNode = true;
+  let textNode;
+  const caretTop = (node, offset) => {
+    range.setStart(node, offset);
+    range.collapse(true);
+    const rect = range.getBoundingClientRect();
+    return rect.height ? rect.top : null;
+  };
+  while ((textNode = walker.nextNode()) && !splitNode) {
+    const isFirstTextNode = firstTextNode;
+    firstTextNode = false;
+    const length = textNode.nodeValue.length;
+    let lowTop = caretTop(textNode, 0);
+    let highTop = caretTop(textNode, length);
+    if (highTop != null) lastTextTop = highTop;
+    if (lowTop == null || highTop == null) continue;
+    if (lowTop >= boundaryY - 0.5) {
+      if (isFirstTextNode) return false;
+      splitNode = textNode;
+      splitOffset = 0;
+      break;
+    }
+    if (highTop < boundaryY - 0.5) continue;
+
+    let low = 0;
+    let high = length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const top = caretTop(textNode, mid);
+      if (top != null && top >= boundaryY - 0.5) high = mid;
+      else low = mid + 1;
+    }
+    if (low >= length) {
+      lastTextTop = caretTop(textNode, Math.max(0, length - 1)) ?? highTop;
+      continue;
+    }
+    splitNode = textNode;
+    splitOffset = low;
+  }
+  if (!splitNode) return lastTextTop != null && lastTextTop < boundaryY - 0.5 ? 'fits' : false;
+
+  const tailRange = document.createRange();
+  tailRange.selectNodeContents(block);
+  tailRange.setStart(splitNode, splitOffset);
+  const tail = tailRange.extractContents();
+  if (!tail.childNodes.length) return false;
+
+  const continuation = block.cloneNode(false);
+  continuation.removeAttribute('data-wbw-page');
+  continuation.removeAttribute('data-wbw-page-shift');
+  continuation.style.removeProperty('transform');
+  continuation.setAttribute('data-wbw-page-continuation', '1');
+  block.setAttribute('data-wbw-page-fragment', '1');
+  continuation.appendChild(tail);
+  block.parentNode.insertBefore(continuation, block.nextSibling);
+
+  if (caretOffset !== null) {
+    const restore = document.createRange();
+    const textWalker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let remaining = caretOffset;
+    let node;
+    while ((node = textWalker.nextNode())) {
+      if (remaining <= node.nodeValue.length) {
+        restore.setStart(node, remaining);
+        restore.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(restore);
+        break;
+      }
+      remaining -= node.nodeValue.length;
+    }
+  }
+  return true;
+}
 function paginateEditor(editor, geometry, margins) {
   if (!editor) return 1;
   const { double, sheetW, sheetH, gap } = geometry;
@@ -375,14 +472,23 @@ function paginateEditor(editor, geometry, margins) {
   const origin = editor.offsetTop;
   const contentStart = page => page * unit + topMargin;
   const contentEnd = page => page * unit + sheetH - bottomMargin;
+
+  Array.from(editor.children).forEach(block => {
+    block.removeAttribute('data-wbw-page');
+    block.removeAttribute('data-wbw-page-shift');
+    block.style.removeProperty('transform');
+    if (!block.getAttribute('style')) block.removeAttribute('style');
+  });
+
   let shift = 0;
   let minPage = 0;
   let lastPage = 0;
-  Array.from(editor.children).forEach(block => {
+  let index = 0;
+  while (index < editor.children.length) {
+    const block = editor.children[index];
     const isBreak = block.classList.contains('wbw-page-break');
     const height = block.offsetHeight;
     const top = origin + block.offsetTop + shift;
-    const bottom = top + height;
     let page = Math.max(0, Math.floor(top / unit));
     let push = 0;
     if (page < minPage) {
@@ -390,18 +496,30 @@ function paginateEditor(editor, geometry, margins) {
       push = contentStart(page) - top;
     } else if (top < contentStart(page) - 0.5) {
       push = contentStart(page) - top;
-    } else if (!isBreak && top >= contentEnd(page) - 0.5) {
-      page += 1;
-      push = contentStart(page) - top;
-    } else if (!isBreak && bottom > contentEnd(page) + 0.5 && height <= usable + 0.5) {
-      page += 1;
-      push = contentStart(page) - top;
     }
+
+    if (!isBreak) {
+      const placedTop = top + push;
+      if (placedTop >= contentEnd(page) - 0.5) {
+        page += 1;
+        push = contentStart(page) - top;
+      } else if (placedTop + height > contentEnd(page) + 0.5) {
+        const blockRect = block.getBoundingClientRect();
+        const scale = block.offsetHeight > 0 ? blockRect.height / block.offsetHeight : 1;
+        const boundaryY = blockRect.top + (contentEnd(page) - top) * scale;
+        const split = splitBlockAtPageBoundary(block, boundaryY);
+        if (split === true) continue;
+        if (split !== 'fits' && height <= usable + 0.5) {
+          page += 1;
+          push = contentStart(page) - top;
+        }
+      }
+    }
+
     shift += push;
     if (isBreak) minPage = page + 1;
     const placedTop = top + push;
     lastPage = Math.max(lastPage, page, Math.floor((placedTop + Math.max(height, 1) - 1) / unit));
-
     const dx = double ? (page % 2) * (sheetW + gap) : 0;
     const dy = shift - (double ? Math.ceil(page / 2) * unit : 0);
     const tx = Math.round(dx);
@@ -410,15 +528,11 @@ function paginateEditor(editor, geometry, margins) {
       const value = `translate(${tx}px, ${ty}px)`;
       if (block.style.transform !== value) block.style.transform = value;
       if (block.getAttribute('data-wbw-page') !== '1') block.setAttribute('data-wbw-page', '1');
-    } else if (block.hasAttribute('data-wbw-page') || block.style.transform) {
-      block.removeAttribute('data-wbw-page');
-      block.style.removeProperty('transform');
-      if (!block.getAttribute('style')) block.removeAttribute('style');
     }
-  });
+    index += 1;
+  }
   return lastPage + 1;
 }
-
 const randomNames = ['말하는 하마', '느긋한 문어', '잠든 고양이', '산책하는 구름', '수줍은 여우', '책 읽는 펭귄', '느린 거북이'];
 // 화면 라벨만 API가 받는 글꼴 ID로 바꾼다. PDF 대체 글꼴(Gelasio, Nanum Myeongjo 등)을
 // 원래 선택한 글꼴(Georgia, Batang 등)로 역매핑하면 서로 다른 ID가 하나로 합쳐지므로,
@@ -659,6 +773,7 @@ export default function App() {
   // [글꼴 수정] 선택한 글꼴 → 식별 표식 → generic → 서버 PDF 대체 순서로 항상 안전한 스택을 만든다.
   const cssFontStackFor = family => buildFontStack(pdfFontCatalog, family);
   const [inlineFormat, setInlineFormat] = useState({});
+  const [selectedText, setSelectedText] = useState(null);
   const [sizeInput, setSizeInput] = useState('16');
   // [글자 크기] 크기 입력칸 포커스 유지와 입력 지연 적용(debounce)을 위한 ref들
   const sizeInputRef = useRef(null);
@@ -682,6 +797,8 @@ export default function App() {
   const previousModalRef = useRef('');
   const pageBreakLockRef = useRef(0);
   const layoutPagesRef = useRef(null);
+  const layoutTimerRef = useRef(null);
+  const compositionPendingRef = useRef(false);
   // [수정 4] 자동저장이 항상 최신 함수/값을 쓰고, 한 번에 하나씩만 실행되도록 하는 ref들
   const saveDraftRef = useRef(null);
   const selectedDocRef = useRef(null);
@@ -868,12 +985,17 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     observer.observe(workspace);
     return () => observer.disconnect();
   }, [view]);
+  useEffect(() => () => {
+    if (layoutTimerRef.current) window.clearTimeout(layoutTimerRef.current);
+    layoutTimerRef.current = null;
+  }, []);
   /* 편집기: 글 열기 (본문 HTML을 편집 영역에 넣음) — [수정 3] selectedDoc 대신 editorKey */
   useLayoutEffect(() => {
     if (view !== 'editor' || !editorRef.current) return;
     const editor = editorRef.current;
     try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch { /* 지원하지 않는 브라우저는 기본값 사용 */ }
     editor.innerHTML = draft.body || '<p><br></p>';
+    setSelectedText(null);
     // [글꼴 수정] 저장된 인라인 글꼴은 이름 하나뿐이므로, 다시 열 때 대체 글꼴 스택을 입혀서
     // 선택 직후와 재로드 후의 글꼴 모양이 같아지게 한다.
     editor.querySelectorAll('[style*="font-family"], font[face]').forEach(element => {
@@ -896,11 +1018,12 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
   }, [view, editorKey]);
   /* 편집기: 글/서식/용지가 바뀔 때마다 쪽 배치를 다시 계산 */
   useLayoutEffect(() => {
-    if (view !== 'editor' || !editorRef.current) return undefined;
-    layoutPages();
-    let alive = true;
-    document.fonts?.ready?.then(() => { if (alive) layoutPagesRef.current?.(); });
-    return () => { alive = false; };
+    if (view !== 'editor' || !editorRef.current || layoutTimerRef.current) return;
+    // Limit expensive pagination to at most one pass every 130 ms during typing.
+    layoutTimerRef.current = window.setTimeout(() => {
+      layoutTimerRef.current = null;
+      layoutPagesRef.current?.();
+    }, 130);
   }, [
   view,
   selectedDoc,
@@ -939,11 +1062,17 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     const syncSelectionFormat = () => {
       const selection = window.getSelection();
       const editor = editorRef.current;
-      // Toolbar controls take focus while the user picks a format. Keep the
-      // editor's saved range intact until the formatting command restores it.
+      if (compositionPendingRef.current) return;
+      // Toolbar controls take focus while formatting; retain the selected range count.
       if (document.activeElement?.closest?.('.toolbar')) return;
-      if (!selection?.rangeCount || !editor?.contains(selection.anchorNode)) return;
-      const range = selection.getRangeAt(0).cloneRange();
+      if (!selection?.rangeCount || !editor?.contains(selection.anchorNode)) {
+        setSelectedText(current => current === null ? current : null);
+        return;
+      }
+      const liveRange = selection.getRangeAt(0);
+      const nextText = liveRange.collapsed ? null : liveRange.toString();
+      setSelectedText(current => current === nextText ? current : nextText);
+      const range = liveRange.cloneRange();
       editorSelectionRef.current = range;
       positionEmptyPlaceholder(range);
       setInlineFormat(readSelectionFormat(range));
@@ -1158,8 +1287,7 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
   function nodeAtPath(root, path) {
     return path?.reduce((node, index) => node?.childNodes?.[index] || null, root) || (path?.length === 0 ? root : null);
   }
-  function captureEditorSnapshot() {
-    const editor = editorRef.current;
+  function captureEditorBookmark(editor = editorRef.current) {
     if (!editor) return null;
     const selection = window.getSelection();
     const activeRange = selection?.rangeCount && editor.contains(selection.anchorNode)
@@ -1168,11 +1296,15 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
       : null;
     const savedRange = editorSelectionRef.current;
     const range = activeRange || (savedRange && editor.contains(savedRange.commonAncestorContainer) ? savedRange : null);
-    const bookmark = range ? {
+    return range ? {
       startPath: nodePath(editor, range.startContainer), startOffset: range.startOffset,
       endPath: nodePath(editor, range.endContainer), endOffset: range.endOffset
     } : null;
-    return { html: cleanEditorHtml(editor), defaults: { font: draft.font, size: draft.size, color: draft.color }, selection: bookmark };
+  }
+  function captureEditorSnapshot() {
+    const editor = editorRef.current;
+    if (!editor) return null;
+    return { html: cleanEditorHtml(editor), defaults: { font: draft.font, size: draft.size, color: draft.color }, selection: captureEditorBookmark(editor) };
   }
   function recordEditorChange(before, after = captureEditorSnapshot()) {
     if (!before || !after) return;
@@ -1190,7 +1322,9 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
   function handleEditorBeforeInput() {
     const history = editorHistoryRef.current;
     if (history.applying || history.transaction) return;
-    history.pending = captureEditorSnapshot();
+    // Reuse the previous HTML snapshot; only refresh the caret bookmark before each input.
+    const previous = history.last || captureEditorSnapshot();
+    history.pending = previous ? { ...previous, selection: captureEditorBookmark() } : null;
   }
   /* [들여쓰기] 에디터 바로 아래에 문단(<p>) 없이 글자나 <br>만 남으면 <p>로 감싸서 들여쓰기·줄 간격 규칙이 계속 적용되게 한다. */
   function ensureEditorBlocks() {
@@ -1239,20 +1373,40 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
       editorSelectionRef.current = caret.cloneRange();
     }
   }
-  function handleEditorInput() {
+  function commitEditorInput() {
     const history = editorHistoryRef.current;
     if (history.applying || history.transaction) return;
     ensureEditorBlocks();
     const before = history.pending || history.last || captureEditorSnapshot();
-    recordEditorChange(before);
-    onBodyInput();
+    const after = captureEditorSnapshot();
+    recordEditorChange(before, after);
+    onBodyInput({}, after?.html);
     requestAnimationFrame(() => positionEmptyPlaceholder());
   }
-
+  function handleEditorInput(event) {
+    const native = event?.nativeEvent;
+    if (native?.isComposing || native?.inputType === 'insertCompositionText') {
+      compositionPendingRef.current = true;
+      return;
+    }
+    compositionPendingRef.current = false;
+    commitEditorInput();
+  }
+  function handleEditorCompositionStart() {
+    compositionPendingRef.current = true;
+  }
+  function handleEditorCompositionEnd() {
+    if (!compositionPendingRef.current) return;
+    window.setTimeout(() => {
+      if (!compositionPendingRef.current) return;
+      compositionPendingRef.current = false;
+      commitEditorInput();
+    }, 0);
+  }
   function positionEmptyPlaceholder(range = null) {
     const editor = editorRef.current;
     const placeholder = placeholderRef.current;
-    if (!editor || !placeholder || hasEditorInput(cleanEditorHtml(editor))) return;
+    if (!editor || !placeholder || editor.textContent.length > 0) return;
 
     const selection = window.getSelection();
     const caretRange = range || (selection?.rangeCount && editor.contains(selection.anchorNode)
@@ -1449,9 +1603,9 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     event.preventDefault();
     event.dataTransfer.dropEffect = 'none';
   }
-  function onBodyInput(overrides = {}) {
+  function onBodyInput(overrides = {}, bodyHtml = null) {
     if (!editorRef.current) return;
-    const next = { ...draft, ...overrides, body: cleanEditorHtml(editorRef.current) };
+    const next = { ...draft, ...overrides, body: bodyHtml ?? cleanEditorHtml(editorRef.current) };
     setDraft(next);
     setSaveState('수정 중…');
     const now = Date.now();
@@ -2105,6 +2259,7 @@ const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(appPath);
   const wrapStyle = geometry.double
     ? { width: (geometry.sheetW * 2 + geometry.gap) * geometry.scale, height: paperHeight * geometry.scale }
     : { width: geometry.sheetW };
+  const countText = selectedText === null ? countChars(draft.body) : selectedText;
   const paperInlineStyle = {
     ...paperStyle(draft, geometry.sheetW, cssFontStackFor(draft.font)),
     '--sheet-w': `${geometry.sheetW}px`,
@@ -2154,8 +2309,8 @@ const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(appPath);
         <IconButton title="가운데 정렬" active={inlineFormat.align==='center'} onClick={()=>applyAlign('justifyCenter')}><AlignCenter size={17}/></IconButton>
         <IconButton title="오른쪽 정렬" active={inlineFormat.align==='right'} onClick={()=>applyAlign('justifyRight')}><AlignRight size={17}/></IconButton>
         <IconButton title="양쪽 정렬" active={inlineFormat.align==='justify'} onClick={()=>applyAlign('justifyFull')}><AlignJustify size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group layout-tweaks"><button className="toolbar-text" onClick={()=>setModal('layout')}>자간 · 줄 간격</button></div><div className="toolbar-spacer"/></div>
-      <div className="writing-workspace" ref={workspaceRef}><div className={`paper-wrap ${geometry.double?'paper-wrap-double':''}`} style={wrapStyle}><div className={`paper ${draft.page === 'Letter' ? 'paper-letter' : 'paper-paged'} ${geometry.double?'paper-spread':''} ${geometry.double && pageCount % 2 === 1 ? 'paper-odd' : ''} ${draft.firstLineIndent===false?'':'first-line-indent'}`} style={paperInlineStyle} onMouseDown={handlePaperMouseDown}><div ref={editorRef} className="prose-editor" contentEditable spellCheck={false} suppressContentEditableWarning onBeforeInput={handleEditorBeforeInput} onInput={handleEditorInput} onPaste={handleEditorMediaTransfer} onDragOver={handleEditorDragOver} onDrop={handleEditorMediaTransfer} onMouseDown={handleEmptyEditorMouseDown} onMouseUp={()=>rememberEditorSelection(true)} onKeyUp={()=>rememberEditorSelection(true)} /><span ref={placeholderRef} className={`editor-placeholder${draft.firstLineIndent === false ? '' : ' editor-placeholder-indented'}`} aria-hidden="true" hidden={hasEditorInput(draft.body)}>이곳에서 글을 시작하세요.</span></div></div></div>
-      <footer className="editor-footer editor-bottom-bar"><div className="editor-counts" style={{ columnGap: 18 }}><span>공백 포함 <b><i>{countChars(draft.body).length.toLocaleString('ko-KR')}</i><span>자</span></b></span><span style={{ marginLeft: 18 }}>공백 미포함 <b><i>{countChars(draft.body).replace(/\s/g,'').length.toLocaleString('ko-KR')}</i><span>자</span></b></span></div><div className="editor-bottom-actions" style={{ gap: 12 }}>
+      <div className="writing-workspace" ref={workspaceRef}><div className={`paper-wrap ${geometry.double?'paper-wrap-double':''}`} style={wrapStyle}><div className={`paper ${draft.page === 'Letter' ? 'paper-letter' : 'paper-paged'} ${geometry.double?'paper-spread':''} ${geometry.double && pageCount % 2 === 1 ? 'paper-odd' : ''} ${draft.firstLineIndent===false?'':'first-line-indent'}`} style={paperInlineStyle} onMouseDown={handlePaperMouseDown}><div ref={editorRef} className="prose-editor" contentEditable spellCheck={false} suppressContentEditableWarning onBeforeInput={handleEditorBeforeInput} onInput={handleEditorInput} onCompositionStart={handleEditorCompositionStart} onCompositionEnd={handleEditorCompositionEnd} onPaste={handleEditorMediaTransfer} onDragOver={handleEditorDragOver} onDrop={handleEditorMediaTransfer} onMouseDown={handleEmptyEditorMouseDown} onMouseUp={()=>rememberEditorSelection(true)} onKeyUp={()=>rememberEditorSelection(true)} /><span ref={placeholderRef} className={`editor-placeholder${draft.firstLineIndent === false ? '' : ' editor-placeholder-indented'}`} aria-hidden="true" hidden={hasEditorInput(draft.body)}>이곳에서 글을 시작하세요.</span></div></div></div>
+      <footer className="editor-footer editor-bottom-bar"><div className="editor-counts" style={{ columnGap: 18 }}><span>공백 포함 <b><i>{countText.length.toLocaleString('ko-KR')}</i><span>자</span></b></span><span style={{ marginLeft: 18 }}>공백 미포함 <b><i>{countText.replace(/\s/g,'').length.toLocaleString('ko-KR')}</i><span>자</span></b></span></div><div className="editor-bottom-actions" style={{ gap: 12 }}>
         <button className="button button-light share-button" onClick={openUploadModal}><Share2 size={15}/>업로드</button>
         <button className="button button-dark export-button" onClick={()=>setModal('export')}><Download size={15}/>내보내기</button></div></footer>
     </section>}

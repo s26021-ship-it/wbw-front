@@ -329,7 +329,15 @@
   font: 600 27px var(--paper-font);
   letter-spacing: -0.04em !important;
 }
-.prose-editor p,
+/* 작성 중 기본 문단은 왼쪽 정렬로 두어 공백 입력 때 간격이 늘어나지 않게 합니다.
+   툴바에서 지정한 정렬은 문단의 inline style이 우선 적용됩니다. */
+.prose-editor p {
+  text-align: left;
+  text-justify: auto;
+  word-spacing: normal;
+  letter-spacing: 0;
+}
+
 .print-only p {
   text-align: justify;
   text-justify: inter-word !important;
@@ -421,6 +429,13 @@
     word-spacing: normal !important;
   }
 }
+/* 페이지 경계에서 이어진 문단은 새 문단처럼 띄우거나 들여쓰지 않습니다. */
+.app-shell .editor-page .paper .prose-editor > :is([data-wbw-page-fragment], [style*="--wbw-page-fragment"]),
+.app-shell .reader-body > :is([data-wbw-page-fragment], [style*="--wbw-page-fragment"]),
+.app-shell .print-only > div > :is([data-wbw-page-fragment], [style*="--wbw-page-fragment"]) { margin-block-end: 0 !important; }
+.app-shell .editor-page .paper .prose-editor > :is([data-wbw-page-continuation], [style*="--wbw-page-continuation"]),
+.app-shell .reader-body > :is([data-wbw-page-continuation], [style*="--wbw-page-continuation"]),
+.app-shell .print-only > div > :is([data-wbw-page-continuation], [style*="--wbw-page-continuation"]) { margin-block-start: 0 !important; text-indent: 0 !important; }
 /* 편집 중 Tab 입력을 탭 폭으로 보이고, 저장·읽기·인쇄에서도 공백을 유지합니다. */
 .app-shell .editor-page .paper .prose-editor,
 .app-shell .reader-body,
