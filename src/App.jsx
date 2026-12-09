@@ -9,7 +9,7 @@ import {
   Plus, Printer, Search, Settings, Share2, SlidersHorizontal, Sparkles, Strikethrough,
   Trash2, Underline, X
 } from 'lucide-react';
-import { getCurrentUser, startGoogleLogin, signOut, getFolders, createFolder as apiCreateFolder, updateFolder as apiUpdateFolder, removeFolder as apiRemoveFolder, getDocuments, getDocument, createDocument, updateDocument, moveDocument, deleteDocument, getShares, createShare, updateShare, getSettings, getFonts, getPdfFontStack, updateSettings as apiUpdateSettings, getPublicShare, verifyPublicShare, downloadDocumentPdf } from './backend.js';
+import { completeLoginFromHash, getCurrentUser, startGoogleLogin, signOut, getFolders, createFolder as apiCreateFolder, updateFolder as apiUpdateFolder, removeFolder as apiRemoveFolder, getDocuments, getDocument, createDocument, updateDocument, moveDocument, deleteDocument, getShares, createShare, updateShare, getSettings, getFonts, getPdfFontStack, updateSettings as apiUpdateSettings, getPublicShare, verifyPublicShare, downloadDocumentPdf } from './backend.js';
 
 
 const initial = {
@@ -875,18 +875,27 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
   }, [authUser?.id, data.prefs.nickname]);
   useEffect(() => {
     let active = true;
-    getCurrentUser().then(user => {
-      if (!active) return;
-      setAuthUser(user);
-      syncUserNickname(user);
-      if (new URLSearchParams(window.location.search).get('error') === 'oauth') setAuthError('Google 로그인에 실패했어요. 잠시 후 다시 시도해 주세요.');
-      setAuthReady(true);
-    }).catch(error => {
-      if (!active) return;
-      setAuthError(error?.message || '백엔드 서버에 연결할 수 없어요. 서버 실행 상태를 확인해 주세요.');
-      setAuthReady(true);
-    });
-    return () => { active = false; };
+    (async () => {
+      try {
+        const callback = await completeLoginFromHash();
+        if (!active) return;
+        if (callback.error) {
+          setAuthError('Google 로그인에 실패했어요. (' + callback.error + ')');
+          setAuthReady(true);
+          return;
+        }
+        const user = await getCurrentUser();
+        if (!active) return;
+        setAuthUser(user);
+        syncUserNickname(user);
+        if (new URLSearchParams(window.location.search).get('error') === 'oauth') setAuthError('Google 로그인에 실패했어요. 잠시 후 다시 시도해 주세요.');
+        setAuthReady(true);
+      } catch (error) {
+        if (!active) return;
+        setAuthError(error?.message || '백엔드 서버에 연결할 수 없어요. 서버 실행 상태를 확인해 주세요.');
+        setAuthReady(true);
+      }
+    })();    return () => { active = false; };
   }, []);
   useEffect(() => {
     if (!authReady || !authUser) { if (authReady) setApiReady(true); return; }
@@ -2146,7 +2155,7 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     startGoogleLogin();
   }
   function doSignOut() {
-    signOut().catch(() => {}); nicknameUserIdRef.current = null; setAuthUser(null); setPreviewMode(false); setProfileOpen(false); setView('library'); setNotice('로그아웃했어요.');
+    signOut(); nicknameUserIdRef.current = null; setAuthUser(null); setPreviewMode(false); setProfileOpen(false); setView('library'); setNotice('로그아웃했어요.');
   }
   const findActiveShare = shares => shares.find(s => s.enabled && (!s.expiresAt || Date.parse(s.expiresAt) > Date.now()));
 
