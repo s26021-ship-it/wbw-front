@@ -411,3 +411,21 @@
   .app-shell .editor-page > .editor-bottom-bar .editor-counts { gap: 5px !important; font-size: 8px; }
   .app-shell .editor-page > .editor-bottom-bar .editor-bottom-actions .button { padding-inline: 7px; }
 }
+/* 좁은 화면에서는 기본 양쪽 정렬이 공백을 과하게 늘리지 않도록 왼쪽 정렬한다.
+   사용자가 툴바에서 지정한 정렬(text-align)은 그대로 유지한다. */
+@media (max-width: 650px) {
+  .app-shell .editor-page .paper .prose-editor > :is(p, h1, h2, h3, blockquote, pre):not([style*="text-align"]),
+  .app-shell .editor-page .paper .prose-editor li > p:not([style*="text-align"]) {
+    text-align: left !important;
+    text-justify: auto !important;
+    word-spacing: normal !important;
+  }
+}
+/* 편집 중 Tab 입력을 탭 폭으로 보이고, 저장·읽기·인쇄에서도 공백을 유지합니다. */
+.app-shell .editor-page .paper .prose-editor,
+.app-shell .reader-body,
+.app-shell .print-only {
+  white-space: pre-wrap;
+  tab-size: 4;
+  -moz-tab-size: 4;
+}
