@@ -1018,12 +1018,26 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
   }, [view, editorKey]);
   /* 편집기: 글/서식/용지가 바뀔 때마다 쪽 배치를 다시 계산 */
   useLayoutEffect(() => {
-    if (view !== 'editor' || !editorRef.current || layoutTimerRef.current) return;
-    // Limit expensive pagination to at most one pass every 130 ms during typing.
-    layoutTimerRef.current = window.setTimeout(() => {
+    if (view !== 'editor' || !editorRef.current) return undefined;
+    // Paginating can split a long paragraph into page fragments. Wait for typing and
+    // Korean IME composition to settle so that this DOM change does not reflow the line
+    // while the user is entering text.
+    if (layoutTimerRef.current) window.clearTimeout(layoutTimerRef.current);
+    const runLayout = () => {
+      if (compositionPendingRef.current) {
+        layoutTimerRef.current = window.setTimeout(runLayout, 100);
+        return;
+      }
       layoutTimerRef.current = null;
       layoutPagesRef.current?.();
-    }, 130);
+    };
+    layoutTimerRef.current = window.setTimeout(runLayout, 500);
+    return () => {
+      if (layoutTimerRef.current) {
+        window.clearTimeout(layoutTimerRef.current);
+        layoutTimerRef.current = null;
+      }
+    };
   }, [
   view,
   selectedDoc,
