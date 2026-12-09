@@ -479,21 +479,39 @@ const quoteFont = name => {
   const clean = String(name).replace(/["']/g, '').trim();
   return GENERIC_FONTS.has(clean) ? clean : `"${clean.replace(/"/g, '\\"')}"`;
 };
-// [글꼴 수정] 글꼴 스택 순서: ① 사용자가 고른 글꼴(로컬 대체 포함) → ② 서버 PDF 대체 글꼴 → ③ 식별 표식 → ④ generic.
-// 예전에는 서버 PDF 스택이 앞에 있어서, 화면에는 선택한 글꼴이 아니라 PDF 대체 글꼴(예: Georgia→Gelasio,
-// 바탕/serif→Nanum Myeongjo)이 먼저 보였다. 어떤 글꼴인지는 스택의 첫 글꼴이 아니라 끝의 표식(wbw-font-*)으로
-// 판별하므로 순서를 바꿔도 uiFont/apiFont 왕복에는 영향이 없다.
+// [글꼴 수정] 글꼴 스택 순서: ① 사용자가 고른 글꼴 계열(로컬 대체 포함) → ② 식별 표식 → ③ 같은 계열의 generic(serif/sans-serif)
+// → ④ 서버 PDF 대체 글꼴. 서버 PDF 스택(예: serif → Nanum Myeongjo, Pretendard, Nanum Gothic, ...)을 앞에 두면
+// 명조체에 없는 글자(따옴표, 줄임표 등)가 고딕(Pretendard)으로 대체되어 한 문장에 글꼴이 섞여 "깨져" 보인다.
+// 어떤 글꼴인지는 스택의 첫 글꼴이 아니라 끝의 표식(wbw-font-*)으로 판별하므로 순서를 바꿔도 uiFont/apiFont 왕복에는 영향이 없다.
 // catalog가 비어 있어도(비로그인, /api/fonts 실패, 읽기 화면) 항상 안전한 스택을 돌려준다.
 function buildFontStack(catalog, family) {
-  const server = getPdfFontStack(catalog, family).map(quoteFont);
   const local = (fontPreviewFamily[family] || `${quoteFont(family)}, sans-serif`)
     .split(/,\s*/).filter(Boolean).map(quoteFont);
+  const localConcrete = local.filter(name => !GENERIC_FONTS.has(name));
+  const localGeneric = local.filter(name => GENERIC_FONTS.has(name));
+  const serverRest = getPdfFontStack(catalog, family).map(quoteFont)
+    .filter(name => !local.includes(name) && !GENERIC_FONTS.has(name));
   const marker = [`"wbw-font-${fontMarkerId(family)}"`];
-  const names = [...new Set([...server, ...local])];
-  const generic = names.filter(name => GENERIC_FONTS.has(name));
-  const concrete = names.filter(name => !GENERIC_FONTS.has(name));
-  return [...concrete, ...marker, ...generic].join(', ');
+  return [...localConcrete, ...marker, ...localGeneric, ...serverRest].join(', ');
 }
+// [글자 크기] 같은 구간의 크기를 여러 번 바꾸면 <span>이 겹겹이 쌓이므로, 자식 span이 하나뿐인 span은 합쳐 준다.
+// (글자 노드(text node)는 그대로 옮겨지므로 선택 영역이 유지된다.)
+function mergeNestedSpans(root) {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    root.querySelectorAll('span').forEach(span => {
+      const child = span.firstChild;
+      if (span.childNodes.length === 1 && child.nodeType === Node.ELEMENT_NODE && child.tagName === 'SPAN' && child.attributes.length <= 1) {
+        for (const prop of Array.from(child.style)) span.style.setProperty(prop, child.style.getPropertyValue(prop));
+        child.replaceWith(...child.childNodes);
+        changed = true;
+      }
+    });
+  }
+}
+// [들여쓰기] 첫 줄 들여쓰기는 .prose-editor 바로 아래의 블록(<p> 등)에 CSS로 걸리므로, 블록이 사라지면 들여쓰기도 사라진다.
+const EDITOR_BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'UL', 'OL', 'BLOCKQUOTE', 'PRE', 'HR', 'DIV']);
 function apiSettingsFromPrefs(prefs, previous = {}) {
   const { updatedAt: _updatedAt, ...settings } = previous;
   const palette = themePalettes[prefs.theme] || themePalettes.white;
@@ -637,10 +655,14 @@ export default function App() {
   const [pdfFontCatalog, setPdfFontCatalog] = useState([]);
   const [draft, setDraft] = useState({ title: '', body: '', page: 'A4', viewMode: 'single', visibility: '비공개', marginTop: 24, marginRight: 24, marginBottom: 24, marginLeft: 24, firstLineIndent: true, font: 'Pretendard', size: 16, spacing: 0, line: 1.9, color: '#252525', paragraphSpacing: 0.8 });
 
-  // [글꼴 수정] 선택한 글꼴 → 서버 PDF 대체 → 표식 → generic 순서로 항상 안전한 스택을 만든다.
+  // [글꼴 수정] 선택한 글꼴 → 식별 표식 → generic → 서버 PDF 대체 순서로 항상 안전한 스택을 만든다.
   const cssFontStackFor = family => buildFontStack(pdfFontCatalog, family);
   const [inlineFormat, setInlineFormat] = useState({});
   const [sizeInput, setSizeInput] = useState('16');
+  // [글자 크기] 크기 입력칸 포커스 유지와 입력 지연 적용(debounce)을 위한 ref들
+  const sizeInputRef = useRef(null);
+  const sizeTimerRef = useRef(null);
+  const applySizeRef = useRef(null);
   const [passwordDraft, setPasswordDraft] = useState('');
   const [shareState, setShareState] = useState({ loading: false, share: null });
   const [saveState, setSaveState] = useState('저장됨');
@@ -1169,9 +1191,57 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     if (history.applying || history.transaction) return;
     history.pending = captureEditorSnapshot();
   }
+  /* [들여쓰기] 에디터 바로 아래에 문단(<p>) 없이 글자나 <br>만 남으면 <p>로 감싸서 들여쓰기·줄 간격 규칙이 계속 적용되게 한다. */
+  function ensureEditorBlocks() {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const isBlock = node => node.nodeType === Node.ELEMENT_NODE && EDITOR_BLOCK_TAGS.has(node.tagName);
+    const nodes = [...editor.childNodes];
+    if (nodes.length && nodes.every(isBlock)) return;
+
+    const selection = window.getSelection();
+    const range = selection?.rangeCount && editor.contains(selection.anchorNode) ? selection.getRangeAt(0) : null;
+    let offset = null;
+    if (range) {
+      const pre = document.createRange();
+      pre.selectNodeContents(editor);
+      pre.setEnd(range.startContainer, range.startOffset);
+      offset = pre.toString().length;
+    }
+
+    let paragraph = null;
+    for (const node of nodes) {
+      if (isBlock(node)) { paragraph = null; continue; }
+      if (!paragraph) { paragraph = document.createElement('p'); editor.insertBefore(paragraph, node); }
+      paragraph.appendChild(node);
+    }
+    if (!editor.firstChild) {
+      const empty = document.createElement('p');
+      empty.appendChild(document.createElement('br'));
+      editor.appendChild(empty);
+    }
+
+    if (offset !== null) {
+      const caret = document.createRange();
+      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+      let remaining = offset;
+      let placed = false;
+      let node;
+      while ((node = walker.nextNode())) {
+        if (remaining <= node.nodeValue.length) { caret.setStart(node, remaining); placed = true; break; }
+        remaining -= node.nodeValue.length;
+      }
+      if (!placed) caret.selectNodeContents(offset === 0 ? editor.firstElementChild : editor.lastElementChild);
+      caret.collapse(placed ? true : offset === 0);
+      selection.removeAllRanges();
+      selection.addRange(caret);
+      editorSelectionRef.current = caret.cloneRange();
+    }
+  }
   function handleEditorInput() {
     const history = editorHistoryRef.current;
     if (history.applying || history.transaction) return;
+    ensureEditorBlocks();
     const before = history.pending || history.last || captureEditorSnapshot();
     recordEditorChange(before);
     onBodyInput();
@@ -1292,6 +1362,23 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
       else insertPageBreak();
       return;
     }
+    /* [들여쓰기] 글 맨 앞에서 백스페이스를 누르면 브라우저가 첫 문단(<p>)을 벗겨내 들여쓰기가 사라진다. 지울 글자가 없으니 막는다. */
+    if (event.key === 'Backspace' && !event.ctrlKey && !event.metaKey && !event.altKey
+        && editor && event.target instanceof Node && editor.contains(event.target)
+        && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+      const selection = window.getSelection();
+      const first = editor.firstElementChild;
+      const inFirstBlock = selection?.rangeCount && first && (selection.anchorNode === editor || first.contains(selection.anchorNode));
+      if (inFirstBlock && selection.isCollapsed && ['P', 'H1', 'H2', 'H3', 'DIV'].includes(first.tagName)) {
+        const probe = document.createRange();
+        probe.selectNodeContents(editor);
+        probe.setEnd(selection.anchorNode, selection.anchorOffset);
+        if (probe.toString().length === 0) {   // 글 맨 앞이라 지울 글자가 없음 → 문단 구조를 지키기 위해 막는다
+          event.preventDefault();
+          return;
+        }
+      }
+    }
     if (!(event.ctrlKey || event.metaKey)) return;
     if (event.target instanceof Element && event.target.closest('input, select, textarea')) return;
     const key = event.key.toLowerCase();
@@ -1402,6 +1489,7 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
       span.appendChild(selectedNode);
       selectedSegments.set(item.node, selectedNode);
     }
+    mergeNestedSpans(editor);   // [글자 크기] 같은 구간을 여러 번 바꿔도 <span>이 겹겹이 쌓이지 않게 합친다
     const first = selectedSegments.get(textNodes[0].node);
     const last = selectedSegments.get(textNodes[textNodes.length - 1].node);
     const restoredRange = document.createRange();
@@ -1653,7 +1741,8 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
     });
     setInlineFormat(current => ({ ...current, font }));
   }
-  function changeFontSize(size) {
+  /* [글자 크기] 크기를 바꾸면 바로 적용한다. keepInputFocus가 true면 입력칸에서 계속 입력할 수 있게 에디터로 포커스를 넘기지 않는다. */
+  function changeFontSize(size, keepInputFocus = false) {
     if (!Number.isFinite(size) || size < 1 || size > 72) return;
     const selection = window.getSelection();
     let range = selection?.rangeCount && editorRef.current?.contains(selection.anchorNode) && !selection.isCollapsed
@@ -1663,8 +1752,34 @@ const legacyShareMatch = appPath.match(/^\/share\/([^/]+)\/?$/);
       applyWholeDocumentStyle('size', size);
       return;
     }
-    applyStyleToRange(range, { fontSize: `${size}px` }, true);
+    applyStyleToRange(range, { fontSize: `${size}px` }, !keepInputFocus);
     setInlineFormat(current => ({ ...current, size }));
+  }
+  function applyFontSizeKeepingInputFocus(size) {
+    const input = sizeInputRef.current;
+    const hadFocus = Boolean(input) && document.activeElement === input;
+    changeFontSize(size, true);
+    if (hadFocus) requestAnimationFrame(() => { if (document.activeElement !== input) input.focus({ preventScroll: true }); });
+  }
+  applySizeRef.current = applyFontSizeKeepingInputFocus;   // 타이머가 항상 최신 함수를 쓰도록 한다
+  function handleSizeInputChange(event) {
+    const raw = event.target.value;
+    setSizeInput(raw);
+    clearTimeout(sizeTimerRef.current);
+    const value = Number(raw);
+    if (raw === '' || !Number.isFinite(value) || value < 1 || value > 72) return;
+    // 화살표(▲▼)로 바꿀 때는 즉시, 숫자를 직접 칠 때는 0.25초 뒤에 적용한다. (1을 치는 순간 1px이 되는 것을 피함)
+    const typed = /^(insertText|insertCompositionText|insertFromPaste|deleteContent|deleteByCut)/.test(event.nativeEvent?.inputType || '');
+    if (typed) sizeTimerRef.current = setTimeout(() => applySizeRef.current?.(value), 250);
+    else applyFontSizeKeepingInputFocus(value);
+  }
+  function commitSizeInput() {
+    clearTimeout(sizeTimerRef.current);
+    const value = Number(sizeInput);
+    const current = inlineFormat.size ?? draft.size;
+    if (sizeInput !== '' && Number.isFinite(value) && value >= 1 && value <= 72) {
+      if (value !== current) changeFontSize(value);
+    } else setSizeInput(String(current));
   }
   function createFolder() {
     setDialogInput('');
@@ -2012,7 +2127,7 @@ const isShareRoute = /^\/(?:share|s)\/[^/]+\/?$/.test(appPath);
           {fontOptions(pdfFontCatalog).map(option => <option key={option.family} value={option.family} style={{ fontFamily: cssFontStackFor(option.family) }}>{option.label}</option>)}
         </select>
 
-        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={e=>setSizeInput(e.target.value)} onBlur={()=>{const value=Number(sizeInput);if(sizeInput!==''&&Number.isFinite(value)&&value>=1&&value<=72)changeFontSize(value);else setSizeInput(String(inlineFormat.size??draft.size));restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
+        <ChevronDown size={13}/></label><label className="numeric-toolbar"><input ref={sizeInputRef} type="number" min="1" max="72" step="1" aria-label="글자 크기" value={sizeInput} onChange={handleSizeInputChange} onBlur={()=>{commitSizeInput();restoreEditorSelectionFocus();}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();e.currentTarget.blur();}}}/><span>pt</span></label><label className="icon-button color-picker-button" title="글자색"><span className="color-dot" style={{background:inlineFormat.color || draft.color}}/><input id="color-picker" className="hidden-input" aria-label="글자색 선택" type="color" value={inlineFormat.color || draft.color} onChange={e=>applyTextColor(e.target.value)}/></label></div><span className="tool-divider"/><div className="tool-group"><IconButton title="굵게" active={inlineFormat.bold} onClick={()=>exec('bold')}><Bold size={17}/></IconButton><IconButton title="기울임" active={inlineFormat.italic} onClick={()=>exec('italic')}><Italic size={17}/></IconButton><IconButton title="밑줄" active={inlineFormat.underline} onClick={()=>exec('underline')}><Underline size={17}/></IconButton></div><span className="tool-divider"/><div className="tool-group">
 
         <IconButton title="왼쪽 정렬" active={inlineFormat.align==='left'} onClick={()=>applyAlign('justifyLeft')}><AlignLeft size={17}/></IconButton>
         <IconButton title="가운데 정렬" active={inlineFormat.align==='center'} onClick={()=>applyAlign('justifyCenter')}><AlignCenter size={17}/></IconButton>
@@ -2107,6 +2222,6 @@ function FolderTree({ folder, all, active, setActive, docs, rename, deleteMode, 
       </button>
       {deleteMode ? <button type="button" className="folder-delete" aria-label={`${folder.name} 폴더 삭제`} title="폴더와 하위 폴더 삭제" onClick={event=>{event.stopPropagation();removeFolder(folder);}}><Minus size={17}/></button> : <small className="folder-count">{count}</small>}
     </div>
-    {expanded && nested.map(child=><div className="nested-folder" key={child.id}><FolderTree folder={child} all={all} active={active} setActive={setActive} docs={docs} rename={rename} deleteMode={deleteMode} removeFolder={removeFolder} moveFolder={moveFolder}/></div>)}
+    {expanded && nested.map(child=><div className="nested-folder" key={child.id}><FolderTree folder={child} all={all} active={active} setActive={setActive} docs={docs} rename={renameFolder} deleteMode={deleteMode} removeFolder={removeFolder} moveFolder={moveFolder}/></div>)}
   </div>;
 }
