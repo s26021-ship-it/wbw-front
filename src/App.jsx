@@ -346,8 +346,9 @@ function pageGeometry(page, viewMode, available) {
     sheetW = REF_SHEET_WIDTH[page] || 900;
     scale = Math.min(1, room / (sheetW * 2 + SHEET_GAP));
   } else {
-    // 단면은 화면에 맞추느라 본문 폭을 줄이지 않는다. 좁은 화면은 가로로 스크롤한다.
-    sheetW = REF_SHEET_WIDTH[page] || REF_SHEET_WIDTH.A4;
+    // 좁은 화면에서는 단면 용지를 화면 폭에 맞춰 축소해 가로 스크롤 없이 편집한다.
+    const referenceWidth = REF_SHEET_WIDTH[page] || REF_SHEET_WIDTH.A4;
+    sheetW = room < 650 ? Math.min(referenceWidth, room) : referenceWidth;
   }
   return { double, page, sheetW, sheetH: sheetW * ratio, gap: SHEET_GAP, scale };
 }
